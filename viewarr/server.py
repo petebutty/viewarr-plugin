@@ -35,7 +35,7 @@ FUNCTIONS = {
     "live": "live_now", "games": "followed_games", "recordings": "sport_recordings", "alerts": "score_alerts",
     "event_channels": "event_channels", "just_added": "just_added", "watch_sync": "watch_sync",
     "stream_order": "stream_order", "reports": "reports_auto", "measure": "measure_on", "timeshift": "timeshift",
-    "backups": "backups",
+    "backups": "backups", "guide_pictures": "guide_pictures",
 }
 # Functions that are off until switched on (the rest are on by default).
 DEFAULT_OFF = set()
@@ -488,6 +488,7 @@ def _publish(log=None):
     close_old_connections()
     t0 = time.time()
     srcs = None
+    own = {}
     try:
         own = _own_settings()
         fn = functions(own)
@@ -544,6 +545,20 @@ def _publish(log=None):
         problems["just_added"] = str(exc)[:160]
         if log:
             log.warning("Viewarr: just added failed: %s", exc)
+    # Guide pictures (guidepics.py): one list of programme pictures for the main channel groups, so the TVs needn't
+    # ask for them channel by channel. Rebuilt when the guide changes, else hourly.
+    pics = None
+    try:
+        gp = _module("guidepics")
+        if fn["guide_pictures"]:
+            pics = gp.run(own or {}, _lineup_ids(), _guide_stamp(), log=(lambda m: log.info("Viewarr: %s", m)) if log else None)
+        else:
+            gp.clear()
+            pics = {"off": True}
+    except Exception as exc:
+        problems["guide_pictures"] = str(exc)[:160]
+        if log:
+            log.warning("Viewarr: guide pictures failed: %s", exc)
     # IPTV watch progress kept in step with each user's Emby / Jellyfin (watchsync.py), for users who switched it on.
     watch = None
     try:
@@ -570,7 +585,7 @@ def _publish(log=None):
     house = house_round(log, fn)
     close_old_connections()
     status = {
-        "recorded": recorded, "watch": watch, "just_added": just,
+        "recorded": recorded, "watch": watch, "just_added": just, "guide_pictures": pics,
         "order": house.get("order"), "reports": house.get("reports"), "measured": house.get("measured"),
         "timeshift": _timeshift_status(), "off": sorted(k for k, on in fn.items() if not on and k not in REMOVED),
         "at": result["at"], "seconds": round(time.time() - t0, 1), "bytes": size, "users": users,
