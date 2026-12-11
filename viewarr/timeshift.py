@@ -68,11 +68,11 @@ POLL_S = 0.3
 SETTINGS_EVERY_S = 10
 DEFAULT_WINDOW_MIN = 120
 DEFAULT_MAX = 3
-# Refused below this much free space (a 2-hour HD buffer is about 6 GB).
+# Refused below this much free space (a 2-hour HD buffer is about 6 GB). The defaults of the settings
+# "timeshift_min_free_gb" (this) and "timeshift_start_delay" (START_DELAY_S).
 MIN_FREE_BYTES = 10 * 1024 ** 3
-# While buffers run, free space is looked at every SPACE_EVERY_S; below LOW_FREE_BYTES the newest buffer is stopped
-# (and that channel left alone for LOW_SPACE_REST_S), so a filling disk never fills up completely.
-LOW_FREE_BYTES = 5 * 1024 ** 3
+# While buffers run, free space is looked at every SPACE_EVERY_S; below half the free space kept the newest buffer is
+# stopped (and that channel left alone for LOW_SPACE_REST_S), so a filling disk never fills up completely.
 SPACE_EVERY_S = 60
 LOW_SPACE_REST_S = 300
 # buffer_space() writes a probe file: its answer is kept this long for the status.
@@ -88,6 +88,14 @@ GIVE_UP_S = 900
 # A channel's buffer starts only once it has been playing this long: connecting in its first seconds, while the TV's
 # own player is still filling up, made the picture stutter at the start (2026-11-25).
 START_DELAY_S = 15
+
+
+def setting_number(value, default, lo, hi):
+    """A number setting (a select's text, a typed number), kept between lo and hi; default when it isn't one."""
+    try:
+        return max(lo, min(int(float(str(value).strip())), hi))
+    except (TypeError, ValueError):
+        return default
 
 
 def channel_playing(uuid):
@@ -276,16 +284,17 @@ class Buffer:
             return ""
 
     def kill(self):
+        # Stopped at once (SIGKILL), not asked to finish: its folder is deleted straight after, so there's nothing to
+        # finish writing, and asking took up to 2 s while ffmpeg kept the channel's stream open on the old channel.
+        # (2026-12-08: the buffer should let go the moment the TV changes channel.)
         p = self.proc
         if p is not None and p.poll() is None:
             try:
-                p.terminate()
-                for _ in range(20):
+                p.kill()
+                for _ in range(10):
                     if p.poll() is not None:
                         break
                     time.sleep(0.1)
-                if p.poll() is None:
-                    p.kill()
             except Exception:
                 pass
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -382,6 +391,10 @@ class Manager:
             self.on, self.window_s, self.most = settings_of(raw)
             # "all" channels, or only those without the provider's catch-up (the TVs skip asking for those).
             self.channels = "no_catchup" if str(raw.get("timeshift_channels") or "all").strip() == "no_catchup" else "all"
+            # (Settings since 0.6.16: the start delay, and the free space kept on the buffer's disk; a running
+            # buffer is stopped at half of it.)
+            self.start_delay = setting_number(raw.get("timeshift_start_delay"), START_DELAY_S, 0, 120)
+            self.min_free = setting_number(raw.get("timeshift_min_free_gb"), MIN_FREE_BYTES // 1024 ** 3, 2, 500) * 1024 ** 3
             if not getattr(self, "placed", False):
                 log = getattr(self, "log", None)
                 _clear_old_recordings_dir(log)
@@ -454,7 +467,7 @@ class Manager:
                     self.playing_since.pop(uuid, None)
                     continue
                 since = self.playing_since.setdefault(uuid, now)
-                if now - since < START_DELAY_S:
+                if now - since < getattr(self, "start_delay", START_DELAY_S):
                     continue
                 why = self._refuse_reason()
                 if why:
@@ -513,7 +526,7 @@ class Manager:
         self._publish(users, changed)
 
     def _check_space(self, now):
-        """Every SPACE_EVERY_S while buffers run: below LOW_FREE_BYTES free, the newest buffer is stopped (refused
+        """Every SPACE_EVERY_S while buffers run: below half the free space kept, the newest buffer is stopped (refused
         "low disk space", that channel left alone LOW_SPACE_REST_S). True when one was stopped."""
         if not self.buffers or now - self.space_at < SPACE_EVERY_S:
             return False
@@ -523,7 +536,7 @@ class Manager:
             free = st.f_bavail * st.f_frsize
         except OSError:
             return False
-        if free >= LOW_FREE_BYTES:
+        if free >= getattr(self, "min_free", MIN_FREE_BYTES) // 2:
             return False
         uuid = max(self.buffers, key=lambda u: self.buffers[u].started_at)
         self.buffers.pop(uuid).kill()
@@ -538,7 +551,7 @@ class Manager:
         try:
             os.makedirs(ROOT, exist_ok=True)
             st = os.statvfs(ROOT)
-            if st.f_bavail * st.f_frsize < MIN_FREE_BYTES:
+            if st.f_bavail * st.f_frsize < getattr(self, "min_free", MIN_FREE_BYTES):
                 return "not enough free space"
         except OSError:
             return "the buffer folder can't be made"

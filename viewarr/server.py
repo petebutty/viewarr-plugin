@@ -68,6 +68,14 @@ def _module(name):
     return _MODULES[name]
 
 
+def _interval_s():
+    """Seconds between full rounds: the "update_every" setting (minutes, since 0.6.16), else INTERVAL_S."""
+    try:
+        return _module("timeshift").setting_number(_own_settings().get("update_every"), INTERVAL_S // 60, 2, 60) * 60
+    except Exception:
+        return INTERVAL_S
+
+
 def _own_settings():
     from apps.plugins.models import PluginConfig
     conf = PluginConfig.objects.filter(key="viewarr").first()
@@ -535,6 +543,8 @@ def _publish(log=None):
     just = None
     try:
         ja = _module("justadded")
+        # (How many days back: the "just_added_days" setting, since 0.6.16.)
+        ja.DAYS = _module("timeshift").setting_number((own or {}).get("just_added_days"), 14, 1, 30)
         if fn["just_added"]:
             just = ja.run(_data_dir(), log=(lambda m: log.info("Viewarr: %s", m)) if log else None)
         else:
@@ -653,7 +663,7 @@ def house_round(log=None, fn=None):
                     fails.setdefault(sid, []).extend(times)
             except Exception:
                 pass
-            out["order"] = so.run_round(data_dir, log=plain, extra_fails=fails)
+            out["order"] = so.run_round(data_dir, log=plain, extra_fails=fails, settings=settings)
         else:
             out["order"] = {"reordered": 0, "week": so.reordered_this_week(so.load_state(data_dir), time.time())}
     except Exception as exc:
@@ -710,7 +720,7 @@ def service(stop_event, log=None, status_path=None):
             log.warning("Viewarr: removing the old TV guide / logos didn't finish: %s", exc)
     while not stop_event.is_set():
         asked = _take_flag(REFRESH_FLAG)   # ("Refresh sports now")
-        if asked or time.time() - last_full >= INTERVAL_S:
+        if asked or time.time() - last_full >= _interval_s():
             last_full = time.time()
             try:
                 # A long-lived thread: Django's database connection can go stale between rounds ("round failed" in

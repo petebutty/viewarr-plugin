@@ -223,7 +223,12 @@ def candidates(state=None, settings=None, now=None):
     listed = parse_groups(settings.get("measure_groups", DEFAULT_GROUPS))
     only_listed = settings.get("measure_only_listed") is True
     links = _links()
-    cutoff = datetime.fromtimestamp(now, timezone.utc) - timedelta(days=STALE_DAYS)
+    # (Measured again after the "measure_again_days" setting, since 0.6.16; else STALE_DAYS.)
+    try:
+        again = max(1, min(int(float(str(settings.get("measure_again_days") or STALE_DAYS))), 365))
+    except ValueError:
+        again = STALE_DAYS
+    cutoff = datetime.fromtimestamp(now, timezone.utc) - timedelta(days=again)
     rows = Stream.objects.filter(id__in=list(links)).filter(
         Q(stream_stats__isnull=True) | Q(stream_stats_updated_at__isnull=True) | Q(stream_stats_updated_at__lt=cutoff)
     ).values("id", "name", "url", "m3u_account_id", "m3u_account__name", "stream_stats", "stream_stats_updated_at")

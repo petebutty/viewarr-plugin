@@ -16,7 +16,7 @@ If the plugin is missing or stops, the TVs go back to doing the work themselves.
 - **Best stream first.** For every channel with more than one stream, the best stream is put first in Dispatcharr, so every app and TV in the house starts on it. See [Best stream first](#best-stream-first).
 - **Measuring streams (at night).** Every stream's real picture size and codec, measured with ffprobe in a quiet window so the ranking uses facts rather than name tags. See [Measuring streams](#measuring-streams).
 - **Just added.** Once a day it reads what arrived on each streaming service in the UK over the last fortnight (older films newly added, and new seasons of shows), from JustWatch's web feed, and hands it to every TV for Viewarr's "<service> · Just added" rows. TMDB can't do this: it knows which service has a title, not when it arrived. **Behind a VPN** (JustWatch refuses VPN addresses), an admin's TV fetches the lists over your own connection and hands them to the plugin (Viewarr 0.29.9.3 or later); you can then set the Just added source to Off so the plugin stops trying itself.
-- **Guide pictures.** Once an hour (and whenever the guide changes) it works out the programme pictures for your main channel groups, from an hour ago to 30 hours ahead, and shares them with every TV as one small list. The TV guide then no longer asks the server channel by channel for pictures while it's scrolled: from thousands of requests an hour to a couple of hundred. The groups are set in **Guide picture groups** (default: Entertainment, Movies, Sports, Kids, News); channels in other groups are still looked up by the TV. Switch **Guide pictures** off and the TVs look everything up themselves, as before.
+- **Guide pictures.** Once an hour (and whenever the guide changes) it works out the programme pictures for your main channel groups, from an hour ago to 30 hours ahead (**Guide pictures: hours ahead**: 12 to 48), and shares them with every TV as one small list. The TV guide then no longer asks the server channel by channel for pictures while it's scrolled: from thousands of requests an hour to a couple of hundred. The groups are set in **Guide picture groups** (default: Entertainment, Movies, Sports, Kids, News); channels in other groups are still looked up by the TV. Switch **Guide pictures** off and the TVs look everything up themselves, as before.
 - **Reports from the TVs.** Wrong guide, guide times out, dead stream, wrong logo or name, reported from Viewarr, are fixed straight away and can be undone. See [Reports from the TV](#reports-from-the-tv).
 - **Live now.** It goes through your guide and sports and event groups, and keeps only real live sport:
   - entries the guide marks as live;
@@ -64,11 +64,23 @@ These are free public sites, not run by this plugin's author, and none of them i
 
 Dispatcharr plays a channel's streams in their saved order and only moves on when one fails, so the first stream is the one everybody gets. With **Best stream first** on (it is by default), the plugin ranks the streams of every channel that has more than one, every 5 minutes, and puts the best first:
 
-- **Quality tier**, from the resolution Dispatcharr measured when it has one (see [Measuring streams](#measuring-streams)), else from the stream's name: FHD / 1080, or no tag at all, scores 3; HD / 720 scores 2; SD / 576 / 480 scores 1. 4K / UHD / 2160 scores 0.5 and goes last, because most lines can't carry it. An untagged name counts as full HD because a main provider's streams are often untagged and usually 1080p; the measured picture overrides the name either way.
-- **Health**, from what the TVs saw. Each TV keeps the failures and the last good minute of every stream it played, in its user's Dispatcharr storage, and the plugin merges them for the house. A failure in the last day, or three in a week, costs 10 points; a good minute in the last week earns 1; a stream Dispatcharr marks stale costs 20. A **dead** report from a TV counts as a failure.
-- **Score** = health + tier × 2. Ties keep the current order.
+Each stream gets **points** for what it has, as with custom formats in Sonarr and Radarr, and the highest total goes first (ties keep the current order). The points are settings, easiest set in Viewarr → Settings → Live TV (admins):
 
-A channel is only moved when its best stream beats the current first by a whole point, and at most once an hour, so the order doesn't flap. The order each channel had before the plugin first touched it is remembered, and **Put stream order back** restores every channel at once.
+| The stream | Points to start |
+|---|---|
+| FHD / 1080 (or no tag at all) | 30 |
+| HD / 720 | 20 |
+| SD / 576 / 480 | 10 |
+| 4K / UHD / 2160 | 0 (few channels have it, few lines carry it) |
+| Each provider (M3U account) | 0 (e.g. `Main provider=15, Backup provider=5`) |
+| Measured at 50 / 60 fps | 0 |
+| Played well on a TV this week | +5 |
+| Failed lately (in the last day, three times this week, reported dead, or marked stale by Dispatcharr) | −100 |
+| Not measured yet, while another of the channel's streams is | −25 |
+
+Resolution comes from Dispatcharr's measurement when it has one (see [Measuring streams](#measuring-streams)), else the stream's name; an untagged name counts as full HD, as a main provider's streams are often untagged and usually 1080p. Health comes from what the TVs saw: each TV keeps the failures and last good minute of every stream it played in its user's Dispatcharr storage, merged for the house. Each stream's total and why go to every TV (`viewarr_stream_scores`), so Viewarr's Source list shows them ("45 · FHD +30 · Main provider +15").
+
+A channel is only moved when its best stream beats the current first by 5 points, and at most once an hour, so the order doesn't flap; a change of points reorders every channel at the next round. The order each channel had before the plugin first touched it is remembered, and **Put stream order back** restores every channel at once.
 
 Left alone: channels with a single stream, and channels in the groups [Event Channel Managarr](https://github.com/PiratesIRC/Dispatcharr-Event-Channel-Managarr-Plugin) manages (it orders its own). To pin one channel, add its id to the `keep` list in `_data/viewarr/streamorder.json`.
 
@@ -185,6 +197,7 @@ That's it. Nobody needs to set anything up in Viewarr: each TV finds the plugin 
 
 | Setting | What it does |
 |---|---|
+| **Update every** | How often the plugin does its round of work: 2 to 30 minutes, default 5. Less often means fewer requests to the outside sites, but changes reach the TVs later. Score checks during games stay quick. |
 | **Live now** | On by default. Works out Live now for the house. Off: Live now is off for the house and Viewarr hides it. |
 | **Live now: extra channel groups to search** | The plugin always searches groups whose names sound like sport (Sports, Football, Events, Box Office, EPL…) and Event Channel Managarr's groups. Add others here, such as your provider's event-feed groups. Easier: switch a group on in Viewarr → Settings → Live TV → Live now groups, and the plugin searches it from the next round. |
 | **Followed games and where they're on** | On by default. Fixtures of every followed team and league (ESPN) and the channel for each game (the guide, UK football TV listings). Off: no fixtures or listings fetched here; the Sports page places games from each TV's own guide only. Sport recordings and score alerts need it on. |
@@ -192,8 +205,10 @@ That's it. Nobody needs to set anything up in Viewarr: each TV finds the plugin 
 | **Score alerts and live scores** | On by default. The 45-second score checks for alerts and the ticker's Live scores. Off: the stored alerts are emptied and Viewarr hides score alerts and Live scores. |
 | **Event channels: only with a listing** | On by default. Sends the TVs the plugin's event channels (`quiet_channels` in `viewarr_house`), so Viewarr can hide those with nothing listed. Off: an empty list is sent, every event channel is shown and Viewarr hides the option. |
 | **Just added (JustWatch)** | On by default. The daily JustWatch fetch for the "&lt;service&gt; · Just added" rows. Off: the stored lists are removed and Viewarr hides the rows. |
+| **Just added: days back** | 7, 14 (default) or 30 days. |
 | **IPTV progress sync (Plex, Jellyfin, Emby)** | On by default. The house-wide switch for IPTV progress sync; each person still switches it on in Viewarr. Off: no syncing, and Viewarr hides the option. |
 | **Best stream first** | On by default. Puts each channel's best stream first in Dispatcharr; see [Best stream first](#best-stream-first). |
+| **Best stream first: points** | Each stream gets points for what it has (FHD 30, HD 20, SD 10, 4K 0; per provider; 50 / 60 fps 0; played well this week +5; failed lately −100; not measured yet −25), as with custom formats in Sonarr and Radarr, and the highest total goes first. Easiest set in Viewarr → Settings → Live TV (admins); providers as `Name=points, Name=points`. |
 | **Act on reports from the TVs** | On by default. Applies reports from Viewarr straight away; see [Reports from the TV](#reports-from-the-tv). |
 | **Groups never reported** | Groups that are off air most of the time (club TV). Their streams are never marked failing or measured. Comma-separated. |
 | **Change to undo (id)** | Only for the **Undo a change** button on Dispatcharr's page. Viewarr sends the id itself. |
@@ -202,10 +217,13 @@ That's it. Nobody needs to set anything up in Viewarr: each TV finds the plugin 
 | **Measure these channel groups first** | Channel groups in priority order; the rest follow alphabetically. |
 | **Measure only the listed groups** | Off by default. On: skip every other group. |
 | **Provider to measure first** | M3U account name; empty means the one with the most left. |
+| **Measure streams again after** | 7, 30 (default) or 90 days. |
 | **Live timeshift (pause and rewind live TV)** | On by default. Keeps a buffer of each channel being watched; see above. Off: Viewarr hides it. |
 | Live timeshift: channels | All channels (default), or only channels without catch-up (those keep using the provider's catch-up). |
 | **Live timeshift: buffer length** | How far back a TV can rewind: 30 minutes to 4 hours, default 2 hours. An HD channel takes about 3 GB an hour on the server while it's watched. |
 | **Live timeshift: channels at once** | Default 3. Beyond it a TV has catch-up (if the channel has it) or live only. |
+| **Live timeshift: start after** | How long a channel plays before its buffer joins: straight away to 1 minute, default 15 seconds. Joining while the TV is still starting the channel can make the picture stutter. |
+| **Live timeshift: keep free on disk** | 5 to 100 GB, default 10. No new buffer below it; at half of it the newest buffer stops. |
 | **Backups** | On by default. Off: Viewarr hides Backups and the plugin refuses them; saved ones are kept. |
 
 Every function can be switched on or off, and its options set, from Viewarr itself (Settings → Plugins → Viewarr, admins). The plugin tells the TVs which functions are on (`functions` in `viewarr_server`); while one is off it's off for the whole house and Viewarr hides it. Only with no plugin at all do the TVs do these jobs themselves, as before.

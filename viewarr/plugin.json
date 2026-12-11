@@ -1,6 +1,6 @@
 {
   "name": "Viewarr",
-  "version": "0.6.15",
+  "version": "0.6.17",
   "description": "The server half of Viewarr: does the sports and guide work once for the whole house, puts each channel's best stream first, acts on reports from the TVs, so every TV is quicker and keeps working with the TVs off.",
   "author": "petebutty",
   "license": "MIT",
@@ -13,7 +13,36 @@
       "id": "about",
       "label": "How it works with Viewarr",
       "type": "info",
-      "help_text": "How it works with Viewarr: Viewarr works without this plugin, but then every TV does all the work itself. With it, Dispatcharr does that work once for the house, every 5 minutes, and leaves the answers in each person's own Dispatcharr storage; each TV just reads them.\n\nWhat it does:\n• Live now and Sports: which games are on, in the leagues and teams anyone follows, and which channel shows each (from Dispatcharr's guide, ESPN and UK football TV listings weeks ahead).\n• Recordings for sport: \"Record all <team>\" or Record on a game that isn't in the guide yet is made as soon as the guide lists it, even with every TV off.\n• Score alerts and live scores: kick-offs, goals and results, only for the teams each person switches alerts on for (off until they do, in Viewarr → Settings → Sports).\n• Best stream first: each channel's best stream (FHD before HD before SD; streams that keep failing on the TVs drop down) is put first in Dispatcharr, so every app and TV starts on it.\n• Just added: what arrived on each streaming service in the UK in the last fortnight (films, and new seasons of shows), once a day from JustWatch, for Viewarr's \"<service> · Just added\" rows.\n• Reports from the TVs: wrong guide, guide times out, dead stream, wrong logo or name, reported from Viewarr and applied straight away; each change can be undone.\n• Measuring streams at night: each stream's real picture size and codec, checked with ffprobe in a quiet window, one at a time, always leaving the provider a line for watching.\n• Live timeshift: pause, rewind and fast-forward any live channel, from a buffer kept here while it's watched.\n• Backups of an admin's Viewarr setup (Viewarr → Settings → Users & profiles → Backups).\n\nEach of these can be switched off below (or from Viewarr → Settings → Plugins → Viewarr); it's then off for the whole house and Viewarr hides it. Nothing needs setting up in Viewarr: a TV finds the plugin by itself. If the plugin stops, the TVs go back to doing the work themselves."
+      "help_text": "How it works with Viewarr: Viewarr works without this plugin, but then every TV does all the work itself. With it, Dispatcharr does that work once for the house, every 5 minutes (Update every, below), and leaves the answers in each person's own Dispatcharr storage; each TV just reads them.\n\nWhat it does:\n• Live now and Sports: which games are on, in the leagues and teams anyone follows, and which channel shows each (from Dispatcharr's guide, ESPN and UK football TV listings weeks ahead).\n• Recordings for sport: \"Record all <team>\" or Record on a game that isn't in the guide yet is made as soon as the guide lists it, even with every TV off.\n• Score alerts and live scores: kick-offs, goals and results, only for the teams each person switches alerts on for (off until they do, in Viewarr → Settings → Sports).\n• Best stream first: each channel's best stream (FHD before HD before SD; streams that keep failing on the TVs drop down) is put first in Dispatcharr, so every app and TV starts on it.\n• Just added: what arrived on each streaming service in the UK in the last fortnight (films, and new seasons of shows), once a day from JustWatch, for Viewarr's \"<service> · Just added\" rows.\n• Reports from the TVs: wrong guide, guide times out, dead stream, wrong logo or name, reported from Viewarr and applied straight away; each change can be undone.\n• Measuring streams at night: each stream's real picture size and codec, checked with ffprobe in a quiet window, one at a time, always leaving the provider a line for watching.\n• Live timeshift: pause, rewind and fast-forward any live channel, from a buffer kept here while it's watched.\n• Backups of an admin's Viewarr setup (Viewarr → Settings → Users & profiles → Backups).\n\nEach of these can be switched off below (or from Viewarr → Settings → Plugins → Viewarr); it's then off for the whole house and Viewarr hides it. Nothing needs setting up in Viewarr: a TV finds the plugin by itself. If the plugin stops, the TVs go back to doing the work themselves."
+    },
+    {
+      "id": "update_every",
+      "label": "Update every",
+      "type": "select",
+      "default": "5",
+      "options": [
+        {
+          "value": "2",
+          "label": "2 minutes"
+        },
+        {
+          "value": "5",
+          "label": "5 minutes"
+        },
+        {
+          "value": "10",
+          "label": "10 minutes"
+        },
+        {
+          "value": "15",
+          "label": "15 minutes"
+        },
+        {
+          "value": "30",
+          "label": "30 minutes"
+        }
+      ],
+      "help_text": "How often the plugin does its round of work for the TVs (sports, Live now, guide pictures, best streams, reports). Less often: fewer requests to the sports and listings sites, but new games and changes reach the TVs later. Score checks during live games stay quick either way."
     },
     {
       "id": "sources_about",
@@ -122,6 +151,27 @@
       "help_text": "What arrived on each streaming service in the UK in the last fortnight, fetched once a day from JustWatch for Viewarr's \"<service> · Just added\" rows. Off: switched off for the whole house, and Viewarr hides it."
     },
     {
+      "id": "just_added_days",
+      "label": "Just added: days back",
+      "type": "select",
+      "default": "14",
+      "options": [
+        {
+          "value": "7",
+          "label": "7 days"
+        },
+        {
+          "value": "14",
+          "label": "14 days"
+        },
+        {
+          "value": "30",
+          "label": "30 days"
+        }
+      ],
+      "help_text": "How far back the Just added rows go."
+    },
+    {
       "id": "guide_pictures",
       "label": "Guide pictures",
       "type": "boolean",
@@ -133,7 +183,32 @@
       "label": "Guide pictures: channel groups",
       "type": "string",
       "default": "Entertainment, Movies, Sports, Kids, News",
-      "help_text": "Dispatcharr channel groups whose programme pictures are worked out here, comma-separated (the ones watched most). Kept small: about 30 hours ahead, shortened if the list would be too big."
+      "help_text": "Dispatcharr channel groups whose programme pictures are worked out here, comma-separated (the ones watched most). Kept small: see Guide pictures: hours ahead."
+    },
+    {
+      "id": "guide_pictures_hours",
+      "label": "Guide pictures: hours ahead",
+      "type": "select",
+      "default": "30",
+      "options": [
+        {
+          "value": "12",
+          "label": "12 hours"
+        },
+        {
+          "value": "24",
+          "label": "24 hours"
+        },
+        {
+          "value": "30",
+          "label": "30 hours"
+        },
+        {
+          "value": "48",
+          "label": "48 hours"
+        }
+      ],
+      "help_text": "How far ahead programme pictures are worked out. Shortened by itself if the list would be too big."
     },
     {
       "id": "watch_about",
@@ -154,6 +229,75 @@
       "type": "boolean",
       "default": true,
       "help_text": "Puts each channel's best stream first in Dispatcharr, so every app and TV starts on it; streams that keep failing on the TVs drop down the list. Only channels with more than one stream, never Event Channel Managarr's groups; a channel is moved at most once an hour. \"Put stream order back\" below undoes every move."
+    },
+    {
+      "id": "points_info",
+      "label": "Best stream first: points",
+      "type": "info",
+      "help_text": "Each stream gets the points below for what it has, as with custom formats in Sonarr and Radarr, and the highest total goes first on its channel (ties keep the order they have). A change reorders every channel at the next round. Easiest set in Viewarr → Settings → Live TV (admins), where the Source list also shows each stream's points."
+    },
+    {
+      "id": "points_fhd",
+      "label": "Best stream first: FHD (1080)",
+      "type": "number",
+      "default": 30,
+      "help_text": "Points for a full HD stream: measured by Dispatcharr, else FHD / 1080 in its name, or no tag at all."
+    },
+    {
+      "id": "points_hd",
+      "label": "Best stream first: HD (720)",
+      "type": "number",
+      "default": 20,
+      "help_text": "Points for an HD stream (720)."
+    },
+    {
+      "id": "points_sd",
+      "label": "Best stream first: SD",
+      "type": "number",
+      "default": 10,
+      "help_text": "Points for an SD stream (576 / 480)."
+    },
+    {
+      "id": "points_uhd",
+      "label": "Best stream first: 4K",
+      "type": "number",
+      "default": 0,
+      "help_text": "Points for a 4K stream. Few channels have one and few lines carry it, so none to start."
+    },
+    {
+      "id": "points_providers",
+      "label": "Best stream first: providers",
+      "type": "string",
+      "default": "",
+      "help_text": "Points per provider (M3U account, as Dispatcharr names it): Name=points, comma-separated, e.g. Main provider=15, Backup provider=5. Providers not listed get none."
+    },
+    {
+      "id": "points_fps50",
+      "label": "Best stream first: 50 / 60 fps",
+      "type": "number",
+      "default": 0,
+      "help_text": "Points for a stream measured at 50 or 60 frames a second (smoother sport)."
+    },
+    {
+      "id": "points_ok",
+      "label": "Best stream first: Played well this week",
+      "type": "number",
+      "default": 5,
+      "help_text": "Points for a stream that played for a minute without a break on a TV this week."
+    },
+    {
+      "id": "points_failed",
+      "label": "Best stream first: Failed lately",
+      "type": "number",
+      "default": -100,
+      "help_text": "Points (minus) for a stream that failed on a TV in the last day, or three times this week, was reported dead, or that Dispatcharr marks stale."
+    },
+    {
+      "id": "points_unmeasured",
+      "label": "Best stream first: Not measured yet",
+      "type": "number",
+      "default": -25,
+      "help_text": "Points (minus) for a stream nobody has measured yet when another of the channel's streams has been: measured beats assumed."
     },
     {
       "id": "reports_auto",
@@ -211,6 +355,27 @@
       "type": "string",
       "default": "",
       "help_text": "The M3U account whose streams come first within each group, by name as Dispatcharr shows it. Empty: the provider with the most streams still to measure."
+    },
+    {
+      "id": "measure_again_days",
+      "label": "Measure streams again after",
+      "type": "select",
+      "default": "30",
+      "options": [
+        {
+          "value": "7",
+          "label": "7 days"
+        },
+        {
+          "value": "30",
+          "label": "30 days"
+        },
+        {
+          "value": "90",
+          "label": "90 days"
+        }
+      ],
+      "help_text": "A stream that was measured is measured again after this long, in case the provider changed it."
     },
     {
       "id": "timeshift",
@@ -297,6 +462,64 @@
         }
       ],
       "help_text": "At most this many channels are buffered at the same time; a TV on another channel then has catch-up (if the channel has it) or live TV only, as without the plugin."
+    },
+    {
+      "id": "timeshift_start_delay",
+      "label": "Live timeshift: start after",
+      "type": "select",
+      "default": "15",
+      "options": [
+        {
+          "value": "0",
+          "label": "Straight away"
+        },
+        {
+          "value": "5",
+          "label": "5 seconds"
+        },
+        {
+          "value": "15",
+          "label": "15 seconds"
+        },
+        {
+          "value": "30",
+          "label": "30 seconds"
+        },
+        {
+          "value": "60",
+          "label": "1 minute"
+        }
+      ],
+      "help_text": "How long a channel plays before its buffer joins. Joining while the TV is still starting the channel can make the picture stutter at the start; you can only rewind as far back as the buffer joined."
+    },
+    {
+      "id": "timeshift_min_free_gb",
+      "label": "Live timeshift: keep free on disk",
+      "type": "select",
+      "default": "10",
+      "options": [
+        {
+          "value": "5",
+          "label": "5 GB"
+        },
+        {
+          "value": "10",
+          "label": "10 GB"
+        },
+        {
+          "value": "20",
+          "label": "20 GB"
+        },
+        {
+          "value": "50",
+          "label": "50 GB"
+        },
+        {
+          "value": "100",
+          "label": "100 GB"
+        }
+      ],
+      "help_text": "No new buffer starts with less than this free in the buffer folder, and at half of it the newest buffer is stopped. A 2-hour HD buffer is about 6 GB."
     },
     {
       "id": "timeshift_where",

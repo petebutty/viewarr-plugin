@@ -3,16 +3,21 @@
 Dispatcharr plays a channel's streams in their saved order and only moves on when one fails. Every round this ranks
 the streams of each channel that has more than one, and puts the best first:
 
-  * tier from the measured resolution (Stream.stream_stats) when Dispatcharr has one, else from the name: FHD / 1080
-    or no tag at all → 3, HD / 720 → 2, SD / 576 / 480 → 1, 4K / UHD / 2160 → 0.5 (the house line can't carry 4K, so
-    it goes last). Measuring streams at night (measure.py) fills stream_stats, so names matter less over time;
-  * health from what the TVs saw: each TV keeps the failures and last good minute of every stream it played in its
-    user's app data (key ``viewarr_stream_health``), merged across the house. A failure in the last day, or three in
-    a week, costs 10; a good minute in the last week earns 1; a stream Dispatcharr marks stale costs 20. "Dead" reports
-    from the TVs (reports.py) count as failures too;
-  * score = health + tier × 2; ties keep the current order.
+Each stream gets points, as in Sonarr's and Radarr's custom formats (settings since 0.6.17, set from Viewarr →
+Settings → Live TV too), and the highest total goes first; ties keep the current order:
 
-A channel is only reordered when its best stream beats the current first by a whole point, and at most once an hour.
+  * resolution: Dispatcharr's measured picture (Stream.stream_stats) when it has one, else the name's tag; no tag at
+    all counts as FHD. FHD 30, HD 20, SD 10, 4K 0 to start (few channels have 4K, few lines carry it);
+  * provider: points per M3U account ("points_providers": "Main=15, Backup=5"; none to start);
+  * 50 / 60 fps (measured): 0 to start (more favours smooth sport);
+  * played well on a TV this week: +5; failed lately (once in a day, three times in a week, a "dead" report from
+    the TVs, or marked stale by Dispatcharr): -100. Health comes from each TV's ``viewarr_stream_health``, merged;
+  * not measured yet while another of the channel's streams is: -25 (measured beats assumed).
+The starting points give the order the plugin used before points (its old score × 5). A change of points reorders
+every channel at the next round (the hour's hold is skipped once). Each stream's total and why go to every TV
+(``viewarr_stream_scores``) for Viewarr's Source list.
+
+A channel is only reordered when its best stream beats the current first by 5 points, and at most once an hour.
 The order each channel had before the first change is kept in streamorder.json, so "Put stream order back" can undo
 everything. Channels in Event Channel Managarr's groups are left alone, as are channels listed in the state file's
 "keep" list (or carrying ``viewarr_keep_order`` in their custom properties, on Dispatcharr versions that have them),
@@ -29,10 +34,14 @@ import time
 HEALTH_KEY = "viewarr_stream_health"
 PINS_KEY = "viewarr_stream_pins"
 STATE_FILE = "streamorder.json"
+SCORES_KEY = "viewarr_stream_scores"
+# Every stream's points from the last plan (scores_of), for publish_scores.
+LAST_SCORES = {}
+_PUBLISHED = {"hash": None}
 HOLD_S = 3600
 DAY_S = 86400
 WEEK_S = 7 * 86400
-MIN_GAIN = 1.0
+MIN_GAIN = 5
 
 _UHD = re.compile(r"\b(4K|UHD|2160[PI]?)\b", re.I)
 _FHD = re.compile(r"\b(FHD|1080[PI]?)\b", re.I)
@@ -41,6 +50,40 @@ _HD = re.compile(r"\b(HD|720[PI]?)\b", re.I)
 
 
 # ---- Ranking
+
+# Points (configure(), from the plugin settings each round): setting "points_<key>", these to start.
+DEFAULT_POINTS = {"fhd": 30, "hd": 20, "sd": 10, "uhd": 0, "fps50": 0, "ok": 5, "failed": -100, "unmeasured": -25}
+POINTS = dict(DEFAULT_POINTS)
+PROVIDER_POINTS = {}
+
+
+def _int(value, default):
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_providers(text):
+    """"Main=15, Backup=5" → {"main": 15, "backup": 5} (names as Dispatcharr shows them, any case)."""
+    out = {}
+    for part in str(text or "").replace("\n", ",").split(","):
+        if "=" in part:
+            name, _, pts = part.rpartition("=")
+            if name.strip():
+                out[name.strip().lower()] = _int(pts, 0)
+    return out
+
+
+def configure(settings):
+    """The admin's points for this round; returns a signature (a change skips the hold once)."""
+    global PROVIDER_POINTS
+    s = settings or {}
+    for k, d in DEFAULT_POINTS.items():
+        POINTS[k] = _int(s.get("points_" + k), d)
+    PROVIDER_POINTS = parse_providers(s.get("points_providers"))
+    return json.dumps([POINTS, PROVIDER_POINTS], sort_keys=True)
+
 
 def tier_from_name(name):
     """The quality tier a stream's name claims (word-boundary tags only, so "HD" inside a word doesn't count).
@@ -82,22 +125,43 @@ def tier(stream):
     return tier_from_name(stream.name)
 
 
-def health_score(entry, now, stale):
-    """-10 for a stream that failed recently (once in a day or three times in a week), +1 for a good minute this
-    week, -20 when Dispatcharr marks it stale."""
+_RES = {3: ("FHD", "fhd"), 2: ("HD", "hd"), 1: ("SD", "sd"), 0.5: ("4K", "uhd")}
+
+
+def fps50(stream):
+    stats = stream.stream_stats if isinstance(stream.stream_stats, dict) else {}
+    return _int(stats.get("source_fps"), 0) >= 48
+
+
+def failed_lately(entry, now, stale):
     fails = [t for t in (entry or {}).get("f", []) if now - t < WEEK_S]
-    score = 0
-    if any(now - t < DAY_S for t in fails) or len(fails) >= 3:
-        score -= 10
+    return bool(stale) or any(now - t < DAY_S for t in fails) or len(fails) >= 3
+
+
+def breakdown(stream, entry, now, any_measured=False):
+    """(total points, [(why, points)…]) for one stream; parts worth nothing are left out of the list."""
+    label, key = _RES.get(tier(stream), ("FHD", "fhd"))
+    parts = [(label, POINTS[key])]
+    try:
+        provider = (stream.m3u_account.name if stream.m3u_account_id else "").strip()
+    except Exception:
+        provider = ""
+    if provider.lower() in PROVIDER_POINTS:
+        parts.append((provider, PROVIDER_POINTS[provider.lower()]))
+    if fps50(stream):
+        parts.append(("50 fps", POINTS["fps50"]))
     if now - ((entry or {}).get("ok") or 0) < WEEK_S:
-        score += 1
-    if stale:
-        score -= 20
-    return score
+        parts.append(("played well", POINTS["ok"]))
+    if failed_lately(entry, now, stream.is_stale):
+        parts.append(("failed lately", POINTS["failed"]))
+    if any_measured and not measured(stream):
+        parts.append(("not measured", POINTS["unmeasured"]))
+    parts = [(w, p) for w, p in parts if p]
+    return sum(p for _, p in parts), parts
 
 
 def score(stream, entry, now):
-    return health_score(entry, now, bool(stream.is_stale)) + tier(stream) * 2
+    return breakdown(stream, entry, now)[0]
 
 
 # ---- Health from the TVs
@@ -271,7 +335,7 @@ def _links_by_channel():
     from apps.channels.models import Channel, ChannelStream
     channels = list(Channel.objects.annotate(n=Count("streams")).filter(n__gte=2).select_related("channel_group"))
     links = {}
-    rows = ChannelStream.objects.filter(channel__in=channels).select_related("stream").order_by("channel_id", "order", "id")
+    rows = ChannelStream.objects.filter(channel__in=channels).select_related("stream", "stream__m3u_account").order_by("channel_id", "order", "id")
     for cs in rows:
         links.setdefault(cs.channel_id, []).append(cs)
     return [(c, links.get(c.id, [])) for c in channels if len(links.get(c.id, [])) >= 2]
@@ -283,26 +347,27 @@ def measured(stream):
     return bool(stats.get("resolution"))
 
 
-UNMEASURED_PENALTY = 5
-
-
 def rank(links, health, now):
     """
     The channel's links best first; ties keep their current order. Returns [(score, link)].
 
-    Measured beats assumed: once any of the channel's streams has a measured picture size, a stream that hasn't been
-    measured yet drops below the measured ones (its tier is only what its name claims), so a main provider's
-    measured 576p copy isn't swapped for a backup's untagged copy nobody has looked at. Once the backup is measured
-    too, the better picture wins on the facts.
+    Measured beats assumed: once any of the channel's streams has a measured picture size, one that hasn't been
+    measured yet loses the "not measured" points, so a main provider's measured 576p copy isn't swapped for a
+    backup's untagged copy nobody has looked at. Once the backup is measured too, the better picture wins.
     """
     any_measured = any(measured(cs.stream) for cs in links)
-    scored = []
-    for cs in links:
-        sc = score(cs.stream, health.get(cs.stream_id), now)
-        if any_measured and not measured(cs.stream):
-            sc -= UNMEASURED_PENALTY
-        scored.append((sc, cs))
+    scored = [(breakdown(cs.stream, health.get(cs.stream_id), now, any_measured)[0], cs) for cs in links]
     return sorted(scored, key=lambda x: (-x[0], x[1].order, x[1].id))
+
+
+def scores_of(links, health, now):
+    """{stream id: [total, "FHD 30 · Main 15"]} for the TVs' Source list."""
+    any_measured = any(measured(cs.stream) for cs in links)
+    out = {}
+    for cs in links:
+        total, parts = breakdown(cs.stream, health.get(cs.stream_id), now, any_measured)
+        out[str(cs.stream_id)] = [total, " · ".join("%s %+d" % (w, p) for w, p in parts)]
+    return out
 
 
 def spread(ranked):
@@ -321,13 +386,14 @@ def spread(ranked):
     return ranked
 
 
-def _proposal(channel, links, health, now, state):
-    """What to do with one channel: a dict when it should be reordered, else None."""
+def _proposal(channel, links, health, now, state, fresh=False):
+    """What to do with one channel: a dict when it should be reordered, else None. [fresh]: the admin's choices
+    changed, so the hour's hold doesn't count this round."""
     ranked = spread(rank(links, health, now))
     best_score, best = ranked[0]
     current = links[0]
     touched = (state.get("channels") or {}).get(str(channel.id)) or {}
-    if now - (touched.get("changed_at") or 0) < HOLD_S:
+    if not fresh and now - (touched.get("changed_at") or 0) < HOLD_S:
         return None
     if best.id == current.id:
         # First place right already: second place still moves when it should be another provider's best (spread).
@@ -352,7 +418,7 @@ def _proposal(channel, links, health, now, state):
     }
 
 
-def plan(data_dir=None, now=None, extra_fails=None):
+def plan(data_dir=None, now=None, extra_fails=None, fresh=False):
     """The channels that would be reordered now, without changing anything (also the dry-run entry point)."""
     now = now or int(time.time())
     state = load_state(data_dir)
@@ -361,16 +427,42 @@ def plan(data_dir=None, now=None, extra_fails=None):
     quiet = quiet_groups()
     pinned = pinned_channels()
     out = []
+    scores = {}
     for channel, links in _links_by_channel():
         group = (channel.channel_group.name if channel.channel_group_id else "") or ""
+        # A quiet group (club TV): ordered by quality only; being off air isn't a fail.
+        own_health = {} if group.strip().lower() in quiet else health
+        # (Every channel's points for the TVs' Source list, the ones left alone too.)
+        scores.update(scores_of(links, own_health, now))
         # (Stripped: a Dispatcharr group name can carry a trailing space, the settings text can't.)
         if group.strip().lower() in skip_groups or keep_order(channel, state, pinned):
             continue
-        # A quiet group (club TV): ordered by quality only; being off air isn't a fail.
-        p = _proposal(channel, links, {} if group.strip().lower() in quiet else health, now, state)
+        p = _proposal(channel, links, own_health, now, state, fresh)
         if p:
             out.append(p)
+    LAST_SCORES.clear()
+    LAST_SCORES.update(scores)
     return out
+
+
+def publish_scores(log=None):
+    """Every stream's points and why ({"at", "scores": {stream id: [total, why]}}) to every active user, when changed."""
+    if not LAST_SCORES:
+        return
+    from django.contrib.auth import get_user_model
+    from apps.accounts.models import UserAppData
+    body = json.dumps(LAST_SCORES, sort_keys=True, separators=(",", ":"))
+    if body == _PUBLISHED["hash"]:
+        return
+    value = {"at": int(time.time()), "scores": dict(LAST_SCORES)}
+    size = len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+    if size > 120_000:
+        if log:
+            log("Best stream first: stream points too big to share (%d bytes)" % size)
+        return
+    for user in get_user_model().objects.filter(is_active=True).only("id"):
+        UserAppData.objects.update_or_create(user=user, key=SCORES_KEY, defaults={"value": value, "byte_size": size})
+    _PUBLISHED["hash"] = body
 
 
 # ---- Applying and undoing
@@ -389,13 +481,21 @@ def _write_order(links, order):
         ChannelStream.objects.bulk_update(to_update, ["order"])
 
 
-def apply(data_dir, log=None, extra_fails=None):
-    """One round: reorder what the plan says and remember each channel's original order. Returns the count."""
+def apply(data_dir, log=None, extra_fails=None, sig=None):
+    """One round: reorder what the plan says and remember each channel's original order. Returns the count.
+    [sig]: configure()'s signature; a different one from last round's lets every channel move now."""
     now = int(time.time())
-    proposals = plan(data_dir, now, extra_fails)
+    fresh = sig is not None and load_state(data_dir).get("choices") != sig
+    proposals = plan(data_dir, now, extra_fails, fresh)
     if not proposals:
+        if fresh:
+            state = load_state(data_dir)
+            state["choices"] = sig
+            save_state(data_dir, state)
         return 0
     state = load_state(data_dir)
+    if sig is not None:
+        state["choices"] = sig
     channels = state.setdefault("channels", {})
     for p in proposals:
         _write_order(p["links"], p["order"])
@@ -430,9 +530,15 @@ def reset(data_dir):
     return restored
 
 
-def run_round(data_dir, log=None, extra_fails=None):
+def run_round(data_dir, log=None, extra_fails=None, settings=None):
     """Called by the service each round. Returns {"reordered": this round, "week": the last seven days}."""
-    n = apply(data_dir, log, extra_fails)
+    sig = configure(settings) if settings is not None else None
+    n = apply(data_dir, log, extra_fails, sig)
+    try:
+        publish_scores(log)
+    except Exception as exc:
+        if log:
+            log("Best stream first: sharing stream points failed: %s" % exc)
     state = load_state(data_dir)
     week = reordered_this_week(state, int(time.time()))
     return {"reordered": n, "week": week}

@@ -128,7 +128,11 @@ def run(settings, lineup, guide_stamp, log=None):
     now = time.time()
     if key == _LAST["key"] and now - _LAST["at"] < REBUILD_S:
         return {"channels": _LAST["channels"], "pictures": _LAST["pictures"], "bytes": _LAST["bytes"], "kept": True}
-    ahead = AHEAD_S
+    # (How far ahead: the "guide_pictures_hours" setting, since 0.6.16; still shortened below to fit.)
+    try:
+        ahead = max(6, min(int(float(str(settings.get("guide_pictures_hours") or AHEAD_S // 3600))), 72)) * 3600
+    except ValueError:
+        ahead = AHEAD_S
     while True:
         value = _build(groups, lineup, now, ahead)
         value["at"] = int(now)
