@@ -16,6 +16,21 @@ ranking (``fails()``).
 
 The probing runs in its own thread started by the service (server.py), because one probe of a dead stream can take
 20 s and a batch would otherwise break the service's five-minute rhythm; the thread stops with the service.
+
+Black screens: ffprobe only reads the headers, so a provider's black slate passes as
+"1920x1080" and outranks a real 720p picture. Once a stream is measured, and on channels with two or more streams, a
+few seconds of the picture are decoded with ffmpeg (``blackframe`` + ``signalstats``). A stream whose frames are
+almost all black is marked ``black`` in measure.json, and Best stream first (streamorder.py) gives it the
+"black screen" points (-100 to start), so it drops to the bottom without being deleted. Same rules as measuring: the
+window, one stream at a time, only while the provider has a line to spare. A stream with a picture is checked again
+after a week, a black one after a day (so a fixed one comes back up). The setting ``black_check`` turns it off; the
+action "Check a channel for black screens" checks one channel now (setting ``black_channel``).
+
+Looping streams: some streams play, but the provider repeats the same few seconds over and over (often a
+short segment sent in a burst, then repeated). The same decode reads ~45 s and fingerprints every
+frame (64x36 grey, framemd5); when moving frames come back exactly, more than a second apart, the stream is marked
+``loop`` and gets the "looping" points (-100 to start). A one-line account shared with a device outside Dispatcharr
+can loop too, so a loop is treated like black: checked again after a day, cleared when the picture moves on.
 """
 
 import json
@@ -52,6 +67,18 @@ NOW_SECONDS = 150
 # "Measure now" (plugin.py) leaves this file in the data folder rather than probing in the web request; the thread
 # below picks it up within a minute and runs the batch.
 NOW_FLAG = "measure_now.flag"
+# Black screens: seconds of picture decoded, the share of black frames that makes a stream "black", and when to check
+# again (a picture: a week; black: a day; couldn't open: a day). BLACK_FLAG holds a channel to check now (plugin.py).
+BLACK_SECONDS = 45  # long enough to see a ~30 s loop come round (bursty providers send the first 30 s in seconds)
+BLACK_SHARE = 0.9
+BLACK_MIN_FRAMES = 10
+BLACK_TIMEOUT_S = 80
+# A loop: at least this many moving frames (a new picture each) seen before, more than LOOP_GAP_FRAMES earlier.
+LOOP_GAP_FRAMES = 60
+LOOP_MIN_REPEATS = 60
+BLACK_AGAIN_OK_S = 7 * 86400
+BLACK_AGAIN_BLACK_S = 86400
+BLACK_FLAG = "black_check.flag"
 
 _lock = threading.Lock()  # one probe at a time, whichever thread or action asks
 
@@ -353,6 +380,204 @@ def record(stream_id, stats):
     Stream.objects.filter(id=stream_id).update(stream_stats=stats, stream_stats_updated_at=dj_tz.now())
 
 
+# ---- Black screens
+
+def black_command(url, user_agent, seconds=BLACK_SECONDS):
+    """Some seconds of the first video track, shrunk to 64x36 grey: blackframe logs each frame that is 98 % black
+    pixels (luma under 32) and signalstats + metadata every frame's average luma, on stderr; each frame's md5 goes to
+    stdout (framemd5), to spot a loop."""
+    return ["ffmpeg", "-hide_banner", "-nostats", "-user_agent", user_agent, "-rw_timeout", "10000000",
+            "-i", url, "-t", str(seconds), "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", "scale=64:36:flags=area,format=gray,blackframe=amount=98:threshold=32,signalstats,"
+                   "metadata=mode=print:key=lavfi.signalstats.YAVG",
+            "-f", "framemd5", "-"]
+
+
+def loop_from(md5_text):
+    """framemd5 output → {"moving", "repeats", "loop", "loop_frames"}: frames that differ from the one before
+    ("moving") and whose exact picture was already seen more than LOOP_GAP_FRAMES earlier. Live TV never does that;
+    a stream replaying the same segment does it for every frame after the first pass. Still pictures don't count."""
+    hashes = [l.rsplit(",", 1)[-1].strip() for l in (md5_text or "").splitlines() if l and not l.startswith("#")]
+    first, moving, repeats, dist = {}, 0, 0, {}
+    for i, h in enumerate(hashes):
+        if i and h != hashes[i - 1]:
+            moving += 1
+            j = first.get(h)
+            if j is not None and i - j > LOOP_GAP_FRAMES:
+                repeats += 1
+                dist[i - j] = dist.get(i - j, 0) + 1
+        first.setdefault(h, i)
+    return {"moving": moving, "repeats": repeats, "loop": repeats >= LOOP_MIN_REPEATS,
+            "loop_frames": max(dist, key=dist.get) if dist else None}
+
+
+def black_from(stderr):
+    """ffmpeg's log → {"frames", "black_frames", "luma", "black"}, or None when no frame was decoded."""
+    import re
+    lumas = [float(x) for x in re.findall(r"lavfi\.signalstats\.YAVG=([\d.]+)", stderr or "")]
+    if len(lumas) < BLACK_MIN_FRAMES:
+        return None
+    black = len(re.findall(r"\bpblack:\d+", stderr or ""))
+    return {"frames": len(lumas), "black_frames": black, "luma": round(sum(lumas) / len(lumas), 1),
+            "black": black >= BLACK_SHARE * len(lumas)}
+
+
+def black_probe(url, user_agent):
+    """(result, error text): result is None when no picture could be decoded. The result holds both checks."""
+    def text(x):
+        return x.decode(errors="ignore") if isinstance(x, bytes) else (x or "")
+    try:
+        r = subprocess.run(black_command(url, user_agent), capture_output=True, text=True, timeout=BLACK_TIMEOUT_S)
+        out, err = r.stdout, r.stderr
+    except subprocess.TimeoutExpired as exc:
+        out, err = text(exc.stdout), text(exc.stderr)
+    except OSError as exc:
+        return None, "ffmpeg: %s" % exc
+    res = black_from(err)
+    if res:
+        res.update(loop_from(out))
+        if res["black"]:
+            res["loop"] = False  # (a black slate repeats too; it's black first)
+        return res, None
+    lines = [l for l in (err or "").splitlines() if l.strip() and not l.startswith(("[Parsed", "frame=", "["))]
+    return None, (lines[-1][:160] if lines else "no picture decoded")
+
+
+def black_streams(data_dir):
+    """{stream id} of every stream whose last check found a black screen (read by streamorder.py)."""
+    return {int(sid) for sid, e in load_state(data_dir)["streams"].items()
+            if str(sid).isdigit() and e.get("black") is True}
+
+
+def loop_streams(data_dir):
+    """{stream id} of every stream whose last check found it replaying the same segment."""
+    return {int(sid) for sid, e in load_state(data_dir)["streams"].items()
+            if str(sid).isdigit() and e.get("loop") is True}
+
+
+def _black_due(entry, now):
+    e = entry or {}
+    if e.get("black_at"):
+        bad = e.get("black") or e.get("loop") or "loop" not in e  # (checked before loops were: again soon)
+        return now - e["black_at"] >= (BLACK_AGAIN_BLACK_S if bad else BLACK_AGAIN_OK_S)
+    return now - (e.get("black_try") or 0) >= BLACK_AGAIN_BLACK_S
+
+
+def black_one(state, row, log=None):
+    """Check one stream for a black screen and record it in the state. Returns True when a picture was decoded."""
+    now = time.time()
+    res, err = black_probe(row["url"], user_agent_for(row["m3u_account_id"]))
+    e = state["streams"].setdefault(str(row["id"]), {"fails": 0})
+    e["name"] = (row.get("name") or "")[:80]
+    if res is None:
+        e["black_try"] = int(now)
+        if log:
+            log("black check: %s (%s): %s" % ((row.get("name") or "")[:60], row.get("m3u_account__name"), err))
+        return False
+    was = "black screen" if e.get("black") else "looping" if e.get("loop") else "picture"
+    e.update(black=res["black"], black_at=int(now), luma=res["luma"], black_share=round(res["black_frames"] / res["frames"], 2),
+             loop=res["loop"], loop_repeats=res["repeats"], loop_frames=res["loop_frames"])
+    e.pop("black_try", None)
+    now_is = "black screen" if res["black"] else "looping" if res["loop"] else "picture"
+    if log and now_is != was:
+        log("black check: %s (%s, stream %s): %s" % ((row.get("name") or "")[:60], row.get("m3u_account__name"),
+                                                     row["id"], now_is if now_is != "picture" else "picture back"))
+    return True
+
+
+def black_candidates(state, settings=None, now=None, channel_ids=None):
+    """Measured streams due a black check, on channels with two or more streams (only there does the order matter),
+    in the measuring order. [channel_ids]: only those channels' streams, due or not."""
+    from django.db.models import Count
+    from apps.channels.models import Channel, ChannelStream
+    now = now or time.time()
+    settings = settings or {}
+    listed = parse_groups(settings.get("measure_groups", DEFAULT_GROUPS))
+    if channel_ids:
+        chans = list(channel_ids)
+    else:
+        chans = list(Channel.objects.exclude(channel_group_id__in=_managed_group_ids()).annotate(n=Count("streams"))
+                     .filter(n__gte=2).values_list("id", flat=True))
+    rows = ChannelStream.objects.filter(channel_id__in=chans).order_by("channel_id", "order").values(
+        "stream_id", "stream__name", "stream__url", "stream__m3u_account_id", "stream__m3u_account__name",
+        "stream__stream_stats", "channel__channel_group__name", "channel__channel_number", "order")
+    todo, seen = [], set()
+    for r in rows:
+        sid = r["stream_id"]
+        if sid in seen or not r["stream__url"]:
+            continue
+        seen.add(sid)
+        if not channel_ids:
+            stats = r["stream__stream_stats"]
+            if not (isinstance(stats, dict) and stats.get("resolution")):
+                continue  # not measured (or can't be): measuring comes first
+            if not _black_due(state["streams"].get(str(sid)), now):
+                continue
+        group = r["channel__channel_group__name"] or ""
+        rank = listed.index(group.strip().lower()) if group.strip().lower() in listed else len(listed)
+        chno = r["channel__channel_number"] if r["channel__channel_number"] is not None else 1e9
+        todo.append({"id": sid, "name": r["stream__name"], "url": r["stream__url"], "kind": "black",
+                     "m3u_account_id": r["stream__m3u_account_id"], "m3u_account__name": r["stream__m3u_account__name"],
+                     "group": group, "_key": (rank, group.lower(), chno, r["order"])})
+    if not channel_ids:
+        todo.sort(key=lambda r: (r["_key"], r["id"]))
+    return todo
+
+
+def find_channel(text):
+    """A channel by number ("7", "7.0") or by name (exact, then contains; case ignored): (id, name) or None."""
+    from apps.channels.models import Channel
+    text = str(text or "").strip()
+    if not text:
+        return None
+    try:
+        c = Channel.objects.filter(channel_number=float(text)).first()
+        if c:
+            return c.id, c.name
+    except ValueError:
+        pass
+    c = (Channel.objects.filter(name__iexact=text).first() or Channel.objects.filter(name__icontains=text).order_by("channel_number").first())
+    return (c.id, c.name) if c else None
+
+
+def check_channel(data_dir, channel_id, log=None, stop=None):
+    """Every stream of one channel checked for a black screen now (window ignored, the provider's spare line not).
+    Returns {"checked", "black", "failed", "busy", "streams": [(stream id, name, account, verdict)]}."""
+    from django.db import close_old_connections
+    out = {"checked": 0, "black": 0, "loop": 0, "failed": 0, "busy": 0, "streams": []}
+    with _lock:
+        close_old_connections()
+        state = load_state(data_dir)
+        for row in black_candidates(state, channel_ids=[channel_id]):
+            if stop is not None and stop.is_set():
+                break
+            if not line_free(row["m3u_account_id"]):
+                out["busy"] += 1
+                out["streams"].append((row["id"], row["name"], row["m3u_account__name"], "skipped: line busy"))
+                continue
+            ok = black_one(state, row, log)
+            e = state["streams"][str(row["id"])]
+            if ok:
+                out["checked"] += 1
+                out["black"] += 1 if e["black"] else 0
+                out["loop"] += 1 if e.get("loop") else 0
+                if e["black"]:
+                    verdict = "BLACK (%d%% black frames)" % round(100 * e["black_share"])
+                elif e.get("loop"):
+                    verdict = "LOOPING (%d repeated frames, every %s frames)" % (e["loop_repeats"], e["loop_frames"])
+                else:
+                    verdict = "picture (luma %s)" % e["luma"]
+            else:
+                out["failed"] += 1
+                verdict = "wouldn't play"
+            out["streams"].append((row["id"], row["name"], row["m3u_account__name"], verdict))
+            save_state(data_dir, state)
+            _wait(stop, PAUSE_OK_S if ok else PAUSE_FAIL_S // 3)
+        save_state(data_dir, state)
+        close_old_connections()
+    return out
+
+
 # ---- Batches
 
 def _note(state, row, ok, now, spec):
@@ -370,7 +595,9 @@ def _note(state, row, ok, now, spec):
 
 
 def _prune(state, now):
-    state["streams"] = {k: v for k, v in state["streams"].items() if now - (v.get("last_try") or 0) < STALE_DAYS * 86400}
+    def last(v):
+        return max(v.get("last_try") or 0, v.get("black_at") or 0, v.get("black_try") or 0)
+    state["streams"] = {k: v for k, v in state["streams"].items() if now - last(v) < STALE_DAYS * 86400}
 
 
 def probe_one(state, row, spec, log=None):
@@ -412,6 +639,13 @@ def run_batch(data_dir, settings, limit, log=None, ignore_window=False, stop=Non
         close_old_connections()
         state = load_state(data_dir)
         todo = candidates(state, settings)
+        # Black screens after measuring: only streams already measured, so these come last.
+        if settings.get("black_check", True) is not False:
+            try:
+                todo += black_candidates(state, settings)
+            except Exception as exc:
+                if log:
+                    log("black check: couldn't list streams: %s" % exc)
         out["left"] = state["left"] = len(todo)
         tried = 0
         for i, row in enumerate(todo):
@@ -426,7 +660,7 @@ def run_batch(data_dir, settings, limit, log=None, ignore_window=False, stop=Non
                 continue
             _announce(state, todo, i, log)
             tried += 1
-            ok = probe_one(state, row, spec, log)
+            ok = black_one(state, row, log) if row.get("kind") == "black" else probe_one(state, row, spec, log)
             out["done" if ok else "failed"] += 1
             state["left"] = len(todo) - tried
             save_state(data_dir, state)
@@ -462,6 +696,26 @@ def _run_now(stop, data_dir, settings, log):
         save_state(data_dir, st)
 
 
+def _black_now(stop, data_dir, log):
+    """"Check a channel for black screens" (plugin.py) leaves the channel id in BLACK_FLAG: check it, and keep the
+    answer for the action's next press."""
+    path = os.path.join(data_dir, BLACK_FLAG)
+    try:
+        with open(path, encoding="utf-8") as f:
+            cid = int(f.read().strip())
+        os.remove(path)
+    except (OSError, ValueError):
+        return
+    res = check_channel(data_dir, cid, log=log, stop=stop)
+    if log:
+        log("black check: channel %s: %d checked, %d black, %d looping, %d wouldn't play, %d skipped (line busy)" % (
+            cid, res["checked"], res["black"], res["loop"], res["failed"], res["busy"]))
+    with _lock:
+        st = load_state(data_dir)
+        st["last_black_check"] = dict(res, channel_id=cid, at=int(time.time()))
+        save_state(data_dir, st)
+
+
 def _loop(stop, data_dir, settings_fn, log):
     next_log = 0
     while not stop.is_set():
@@ -469,6 +723,7 @@ def _loop(stop, data_dir, settings_fn, log):
             settings = settings_fn() or {}
             if take_flag(data_dir, NOW_FLAG):
                 _run_now(stop, data_dir, settings, log)
+            _black_now(stop, data_dir, log)
             on = settings.get("measure_on", True) is not False
             if on and window_open(settings.get("measure_window", DEFAULT_WINDOW)):
                 res = run_batch(data_dir, settings, limit=10, log=log, stop=stop)

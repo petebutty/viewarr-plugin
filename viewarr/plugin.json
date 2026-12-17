@@ -300,6 +300,20 @@
       "help_text": "Points (minus) for a stream nobody has measured yet when another of the channel's streams has been: measured beats assumed."
     },
     {
+      "id": "points_black",
+      "label": "Best stream first: Black screen",
+      "type": "number",
+      "default": -100,
+      "help_text": "Points (minus) for a stream whose picture was all black when the night measuring last looked at a few seconds of it (a provider's black slate can claim 1080p). The stream stays on the channel, at the bottom."
+    },
+    {
+      "id": "points_loop",
+      "label": "Best stream first: Looping",
+      "type": "number",
+      "default": -100,
+      "help_text": "Points (minus) for a stream that, when last checked, kept replaying the same few seconds instead of live TV. A one-line account also loops when a device outside Dispatcharr is using it, so a looping stream is checked again the next day."
+    },
+    {
       "id": "reports_auto",
       "label": "Act on reports from the TVs",
       "type": "boolean",
@@ -376,6 +390,20 @@
         }
       ],
       "help_text": "A stream that was measured is measured again after this long, in case the provider changed it."
+    },
+    {
+      "id": "black_check",
+      "label": "Check for black screens and loops",
+      "type": "boolean",
+      "default": true,
+      "help_text": "While measuring (same window, one stream at a time, a spare provider line kept), decode about 45 seconds of each measured stream on channels with two or more streams and mark the all-black ones and the ones replaying the same segment, so Best stream first puts them last. Streams with a good picture are checked again weekly, bad ones daily."
+    },
+    {
+      "id": "black_channel",
+      "label": "Channel to check for black screens",
+      "type": "string",
+      "default": "",
+      "help_text": "For the \"Check a channel for black screens\" button: the channel's number (e.g. 7) or name (e.g. CNN). Save, then press the button."
     },
     {
       "id": "timeshift",
@@ -575,6 +603,11 @@
       "id": "measure_now",
       "label": "Measure streams now",
       "description": "One batch of up to 20 streams, ignoring the window: queued for the measuring thread, it starts within a minute and takes up to about 2½ minutes (the results show in the sports service status). A provider's spare line is still respected: nothing is probed while that would take the last line."
+    },
+    {
+      "id": "black_check_now",
+      "label": "Check a channel for black screens and loops",
+      "description": "Checks every stream of the channel in \"Channel to check for black screens\" now (about 20-50 seconds each, one at a time, never taking a provider's last line), ignoring the window. Press once to start; it runs within a minute. Press again later to see the result. Black and looping streams drop to the bottom at the next Best stream first round."
     }
   ],
   "manifest_version": 1,

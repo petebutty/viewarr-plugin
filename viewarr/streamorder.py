@@ -12,7 +12,10 @@ Settings → Live TV too), and the highest total goes first; ties keep the curre
   * 50 / 60 fps (measured): 0 to start (more favours smooth sport);
   * played well on a TV this week: +5; failed lately (once in a day, three times in a week, a "dead" report from
     the TVs, or marked stale by Dispatcharr): -100. Health comes from each TV's ``viewarr_stream_health``, merged;
-  * not measured yet while another of the channel's streams is: -25 (measured beats assumed).
+  * not measured yet while another of the channel's streams is: -25 (measured beats assumed);
+  * black screen: -100 when the night measuring (measure.py) decoded a few seconds of it
+    and found the picture all black, e.g. a provider's black "1080p" slate that would otherwise beat a real 720p;
+  * looping: -100 when the same check found the provider replaying the same few seconds over and over.
 The starting points give the order the plugin used before points (its old score × 5). A change of points reorders
 every channel at the next round (the hour's hold is skipped once). Each stream's total and why go to every TV
 (``viewarr_stream_scores``) for Viewarr's Source list.
@@ -37,6 +40,9 @@ STATE_FILE = "streamorder.json"
 SCORES_KEY = "viewarr_stream_scores"
 # Every stream's points from the last plan (scores_of), for publish_scores.
 LAST_SCORES = {}
+# Streams the last black check found black ({stream id}), read from measure.json by plan() each round.
+BLACK = set()
+LOOP = set()
 _PUBLISHED = {"hash": None}
 HOLD_S = 3600
 DAY_S = 86400
@@ -52,7 +58,8 @@ _HD = re.compile(r"\b(HD|720[PI]?)\b", re.I)
 # ---- Ranking
 
 # Points (configure(), from the plugin settings each round): setting "points_<key>", these to start.
-DEFAULT_POINTS = {"fhd": 30, "hd": 20, "sd": 10, "uhd": 0, "fps50": 0, "ok": 5, "failed": -100, "unmeasured": -25}
+DEFAULT_POINTS = {"fhd": 30, "hd": 20, "sd": 10, "uhd": 0, "fps50": 0, "ok": 5, "failed": -100, "unmeasured": -25,
+                  "black": -100, "loop": -100}
 POINTS = dict(DEFAULT_POINTS)
 PROVIDER_POINTS = {}
 
@@ -156,6 +163,10 @@ def breakdown(stream, entry, now, any_measured=False):
         parts.append(("failed lately", POINTS["failed"]))
     if any_measured and not measured(stream):
         parts.append(("not measured", POINTS["unmeasured"]))
+    if stream.id in BLACK:
+        parts.append(("black screen", POINTS["black"]))
+    elif stream.id in LOOP:
+        parts.append(("looping", POINTS["loop"]))
     parts = [(w, p) for w, p in parts if p]
     return sum(p for _, p in parts), parts
 
@@ -418,9 +429,24 @@ def _proposal(channel, links, health, now, state, fresh=False):
     }
 
 
+def load_black(data_dir, flag="black"):
+    """{stream id} marked [flag] ("black" or "loop") in measure.json by measure.py's picture check."""
+    try:
+        with open(os.path.join(data_dir, "measure.json"), encoding="utf-8") as f:
+            streams = (json.load(f) or {}).get("streams") or {}
+        return {int(k) for k, v in streams.items() if str(k).isdigit() and isinstance(v, dict) and v.get(flag) is True}
+    except Exception:
+        return set()
+
+
 def plan(data_dir=None, now=None, extra_fails=None, fresh=False):
     """The channels that would be reordered now, without changing anything (also the dry-run entry point)."""
     now = now or int(time.time())
+    BLACK.clear()
+    LOOP.clear()
+    if data_dir:
+        BLACK.update(load_black(data_dir))
+        LOOP.update(load_black(data_dir, "loop"))
     state = load_state(data_dir)
     health = house_health(now, extra_fails)
     skip_groups = managed_groups()

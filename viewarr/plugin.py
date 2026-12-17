@@ -190,6 +190,37 @@ class Plugin:
                 "message": f"Measuring queued: up to {ms.NOW_LIMIT} streams, starting within a minute (the results "
                            f"show in the plugin status).{prev}"}
 
+    def _black_check_now(self, params, context):
+        """Queue a black-screen check of one channel for the measuring thread, and show the result
+        of the last one. The channel: parameter "channel", or the "Channel to check for black screens" setting."""
+        text = str(params.get("channel") or ((context or {}).get("settings") or {}).get("black_channel") or "").strip()
+        try:
+            ms = self._module("measure")
+            last = ms.load_state(_DATA).get("last_black_check") or {}
+            prev = ""
+            if last.get("at"):
+                lines = ["%s %s [%s]: %s" % (sid, name, (acc or "")[:24], verdict) for sid, name, acc, verdict in last.get("streams") or []]
+                prev = (f" Last check ({_hhmm(last['at'])}, channel {last.get('channel_id')}): {last.get('checked', 0)} checked, "
+                        f"{last.get('black', 0)} black, {last.get('loop', 0)} looping, {last.get('failed', 0)} wouldn't play, {last.get('busy', 0)} skipped. "
+                        + " | ".join(lines))
+            if os.path.exists(os.path.join(_DATA, ms.BLACK_FLAG)):
+                return {"status": "success", "result": last or None,
+                        "message": "A check is already queued; press again in a minute or two for the result." + prev}
+            if not text:
+                return {"status": "error", "result": last or None,
+                        "message": "Which channel? Put its number or name in \"Channel to check for black screens\", save, then press again." + prev}
+            found = ms.find_channel(text)
+            if not found:
+                return {"status": "error", "message": f"No channel matches \"{text}\"." + prev}
+            os.makedirs(_DATA, exist_ok=True)
+            with open(os.path.join(_DATA, ms.BLACK_FLAG), "w", encoding="utf-8") as f:
+                f.write(str(found[0]))
+        except Exception as exc:
+            return {"status": "error", "message": f"Couldn't queue the black check: {exc}"}
+        return {"status": "success", "queued": True, "result": last or None,
+                "message": f"Black check queued for {found[1]} (channel id {found[0]}): starts within a minute, about "
+                           f"20-50 seconds per stream. Press again afterwards for the result." + prev}
+
     # ---- Best stream first and reports from the TVs (streamorder.py, reports.py), run by the service each round.
 
     def _stream_order_plan(self):
@@ -270,6 +301,8 @@ class Plugin:
             return self._reports_status()
         if action == "measure_now":
             return self._measure_now(context)
+        if action == "black_check_now":
+            return self._black_check_now(params, context)
         if action == "just_added_from_tv":
             return self._just_added_from_tv(params, context)
         if action.startswith("backup_") and ((context or {}).get("settings") or {}).get("backups", True) is False:

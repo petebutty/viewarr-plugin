@@ -77,6 +77,8 @@ Each stream gets **points** for what it has, as with custom formats in Sonarr an
 | Played well on a TV this week | +5 |
 | Failed lately (in the last day, three times this week, reported dead, or marked stale by Dispatcharr) | −100 |
 | Not measured yet, while another of the channel's streams is | −25 |
+| Black screen (see [Black screens and loops](#black-screens-and-loops)) | −100 |
+| Looping: the same few seconds replayed over and over | −100 |
 
 Resolution comes from Dispatcharr's measurement when it has one (see [Measuring streams](#measuring-streams)), else the stream's name; an untagged name counts as full HD, as a main provider's streams are often untagged and usually 1080p. Health comes from what the TVs saw: each TV keeps the failures and last good minute of every stream it played in its user's Dispatcharr storage, merged for the house. Each stream's total and why go to every TV (`viewarr_stream_scores`), so Viewarr's Source list shows them ("45 · FHD +30 · Main provider +15").
 
@@ -98,6 +100,16 @@ Dispatcharr only records a stream's picture size and codec (`stream_stats`, show
 - **Failures:** a stream that can't be measured is left alone for a week; after three failures it counts as a failing stream for Best stream first.
 
 The log says which group it is working through ("Measuring: Entertainment, 212 left"), and **Sports service status** shows tonight's count. **Measure streams now** queues one batch of up to 20 at any time of day: it starts within a minute and takes about 2½ minutes at most, still respecting your lines (the result shows in **Sports service status**).
+
+### Black screens and loops
+
+`ffprobe` only reads a stream's headers, so a provider's black slate that says "1920x1080" (often a few hundred kbps) passes as full HD and outranks a real 720p picture. Some streams play but are no better: the provider replays the same few seconds over and over (often a short segment sent in a burst, then repeated). With **Check for black screens and loops** on (the default), the measuring also looks at the picture:
+
+- **What:** every measured stream on a channel with two or more streams. Streams with a good picture are checked again after a week, black or looping ones after a day, so a stream the provider fixes comes back up.
+- **How:** `ffmpeg` decodes about 45 seconds of the first video track, shrunk to 64×36 grey (`blackframe` + `signalstats`, and `framemd5` for every frame). A stream with 90 % or more black frames is marked black; one whose moving frames come back exactly, more than a second apart, is marked looping (live TV never does that). Best stream first gives them the **Black screen** or **Looping** points (−100 each to start), so they drop to the bottom of their channel. Nothing is deleted.
+- **Shared lines:** a one-line account that a device outside Dispatcharr is also using can loop too, so a loop is never permanent: a stream marked black or looping is checked again the next day.
+- **When and your lines:** after the unmeasured streams, in the same window, one stream at a time, with the same spare-line rule and pauses as measuring.
+- **One channel now:** put a channel's number or name in **Channel to check for black screens**, save, and press **Check a channel for black screens and loops**. It starts within a minute (the window is ignored, your lines are not). Press it again afterwards for each stream's verdict.
 
 ## Reports from the TV
 
