@@ -47,6 +47,8 @@ def _streamorder():
 REPORTS_KEY = "viewarr_reports"
 HOUSE_KEY = "viewarr_house"
 STATE_FILE = "reports.json"
+LOCK_FILE = "reports.lock"
+LOCK_WAIT_S = 20
 KINDS = {"guide_wrong", "guide_times", "dead", "logo", "name", "other"}
 KEEP_CHANGES = 200
 PUBLISH_CHANGES = 30
@@ -85,6 +87,44 @@ def save_state(data_dir, state):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, separators=(",", ":"))
     os.replace(tmp, _path(data_dir))
+
+
+class _StateLock:
+    """reports.json read, changed and saved by one at a time, across processes and threads (a lock on reports.lock
+    beside it): the round runs in the service, Undo in a Celery worker, and each writes the whole file, so the later
+    save used to wipe the other's change. Waits up to LOCK_WAIT_S for the other to finish; gives False when it didn't
+    (the caller then leaves the file alone)."""
+
+    def __init__(self, data_dir, wait_s=LOCK_WAIT_S):
+        self.path = os.path.join(data_dir, LOCK_FILE)
+        self.wait_s = wait_s
+        self.f = None
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "w")
+        until = time.time() + self.wait_s
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if time.time() >= until:
+                    self.f.close()
+                    self.f = None
+                    return False
+                time.sleep(0.1)
+
+    def __exit__(self, *a):
+        if self.f is not None:
+            import fcntl
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_UN)
+            finally:
+                self.f.close()
+                self.f = None
+        return False
 
 
 def prune(state, now):
@@ -147,8 +187,9 @@ def match_guide(channel):
         return None
     current_source = channel.epg_data.epg_source_id if channel.epg_data_id and channel.epg_data else None
     found = []
-    for e in EPGData.objects.select_related("epg_source").only("id", "name", "epg_source__name", "epg_source__is_active"):
-        if e.epg_source_id == current_source or not (e.epg_source and e.epg_source.is_active):
+    for e in EPGData.objects.select_related("epg_source").only("id", "name", "epg_source__name", "epg_source__is_active",
+                                                               "epg_source__custom_properties"):
+        if e.epg_source_id == current_source or not (e.epg_source and usable_source(e.epg_source)):
             continue
         if norm_name(e.name) == want and has_listings(e.id):
             found.append(e)
@@ -176,11 +217,29 @@ def _set_guide(state, item, by, channel, epg, log):
         log("reports: %s → guide %s (%s), reported by %s" % (channel.name, epg.name, source, by))
 
 
+def usable_source(source):
+    """False for a guide source no channel should be moved to: one switched off in Dispatcharr, or the plugin's own
+    old one (the Sky guide removed in 0.6.8: no listings, and retire.py deletes it). An entry with no source at all
+    passes, as before."""
+    if source is None:
+        return True
+    if not source.is_active:
+        return False
+    props = source.custom_properties if isinstance(source.custom_properties, dict) else {}
+    return not (props.get("viewarr_guide") or (source.name or "").startswith("Viewarr: "))
+
+
 def _guide_wrong(state, item, by, channel, log):
     from apps.epg.models import EPGData
     epg = None
     if isinstance(item.get("epg_data_id"), int):
         epg = EPGData.objects.select_related("epg_source").filter(id=item["epg_data_id"]).first()
+        if epg is not None and not usable_source(epg.epg_source if epg.epg_source_id else None):
+            # (A pick from a TV's stale list: taking it left the channel with an empty guide.)
+            if log:
+                log("reports: %s picked guide %s for %s, but its source (%s) is switched off or retired; not used"
+                    % (by, epg.name, channel.name, epg.epg_source.name))
+            epg = None
     elif item.get("epg_data_id") is None:
         epg = match_guide(channel)
     if epg is not None:
@@ -305,6 +364,13 @@ def _undo_payload(undo):
 
 def undo(data_dir, change_id):
     """Reverse one change from the log; returns (ok, message)."""
+    with _StateLock(data_dir) as got:
+        if not got:
+            return False, "The reports round is busy just now; try again in a moment."
+        return _undo(data_dir, change_id)
+
+
+def _undo(data_dir, change_id):
     state = load_state(data_dir)
     entry = next((c for c in state["changes"] if c.get("id") == change_id), None)
     if entry is None:
@@ -368,6 +434,16 @@ def publish(state, order_week, quiet=True):
 
 def run_round(data_dir, log=None, auto=True):
     """Act on new reports (when auto is on) and remember them handled. Returns {"handled": n, "applied": n}."""
+    with _StateLock(data_dir) as got:
+        if not got:
+            # (Nothing read, nothing saved: the reports wait for the next round.)
+            if log:
+                log("reports: the change log is in use (an undo); this round's reports wait for the next one")
+            return {"handled": 0, "applied": 0, "skipped": "busy"}
+        return _run_round(data_dir, log, auto)
+
+
+def _run_round(data_dir, log=None, auto=True):
     now = int(time.time())
     state = load_state(data_dir)
     prune(state, now)

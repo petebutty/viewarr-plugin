@@ -12,7 +12,7 @@ The provider counts every connection, so a stream is only probed while the provi
 more lines, one is always left free for watching; with a single line, only when nobody is watching. After each probe
 there's a pause (longer after a failure), because providers keep counting a connection for a while after it closes.
 A stream that can't be probed is left alone for a week; after three failures it counts as a failing stream for the
-ranking (``fails()``).
+ranking (``probe_dead()``) until it is measured or plays well again.
 
 The probing runs in its own thread started by the service (server.py), because one probe of a dead stream can take
 20 s and a batch would otherwise break the service's five-minute rhythm; the thread stops with the service.
@@ -124,13 +124,36 @@ def _night(state, spec, now):
     return state["night"]
 
 
-def fails(data_dir):
-    """{stream id: [last try time]} for streams that failed three probes or more, merged by the ranking as failures."""
+def _measured_since(tried):
+    """The ids among {stream id: last try} that Dispatcharr has measured since that try (they played through its
+    proxy). Such a stream stops being a candidate here, so no good probe would ever clear its failures."""
+    try:
+        from apps.channels.models import Stream
+        rows = Stream.objects.filter(id__in=list(tried), stream_stats_updated_at__isnull=False).values_list(
+            "id", "stream_stats_updated_at")
+        return {sid for sid, at in rows if at.timestamp() > tried[sid]}
+    except Exception:
+        return set()
+
+
+def probe_dead(data_dir):
+    """{stream id: last try time} for streams that failed three probes or more and haven't been measured since.
+    The ranking (streamorder.py) counts these as failing however old the last try is: a failed stream is only tried
+    again after a week, so a rule by age would let it back to the top between tries. A good probe clears it
+    (_note), as does Dispatcharr measuring the stream itself."""
     out = {}
     for sid, e in load_state(data_dir)["streams"].items():
         if (e.get("fails") or 0) >= FAILS_FOR_HEALTH and str(sid).isdigit():
-            out[int(sid)] = [int(e.get("last_try") or 0)]
+            out[int(sid)] = int(e.get("last_try") or 0)
+    if out:
+        for sid in _measured_since(out):
+            out.pop(sid, None)
     return out
+
+
+def fails(data_dir):
+    """probe_dead() as {stream id: [last try time]}, the shape the service merges with the TVs' dead reports."""
+    return {sid: [t] for sid, t in probe_dead(data_dir).items()}
 
 
 def status(data_dir):
@@ -248,21 +271,50 @@ def candidates(state=None, settings=None, now=None):
 
 # ---- The provider's lines
 
+def _lines_used(profile):
+    """Connections Dispatcharr counts on a profile right now, or None when that can't be read. Dispatcharr keeps
+    the count in Redis (the profile's own counter, and one per login for accounts pooled in a server group); the
+    database's current_viewers field is no longer written, and is only read on versions without those counters."""
+    try:
+        from apps.m3u.connection_pool import get_credential_connection_count, get_profile_connection_count
+    except ImportError:
+        return profile.current_viewers
+    try:
+        from core.utils import RedisClient
+        redis = RedisClient.get_client()
+        if redis is None:
+            return None
+        return max(get_profile_connection_count(profile, redis), get_credential_connection_count(profile, redis))
+    except Exception:
+        return None
+
+
 def line_free(account_id):
     """The connection rule, read fresh each time from the provider's active profiles: with max_streams >= 2, probe
-    only while current_viewers + 1 <= max_streams - 1 (one line always left for watching); with max_streams == 1,
-    only while nobody is watching; an unlimited provider (0) is always free."""
+    only while lines in use + 1 <= max_streams - 1 (one line always left for watching); with max_streams == 1,
+    only while nobody is watching; an unlimited provider (0) is always free. When the count can't be read, the
+    line counts as busy.
+
+    A probe plays the stream's own address, which is the default profile's login, so that profile's lines are the
+    ones that count; without a default among the active profiles, all of them together as before."""
     from apps.m3u.models import M3UAccountProfile
-    profiles = list(M3UAccountProfile.objects.filter(m3u_account_id=account_id, is_active=True).only("max_streams", "current_viewers"))
+    profiles = list(M3UAccountProfile.objects.filter(m3u_account_id=account_id, is_active=True).select_related("m3u_account"))
     if not profiles:
         return False
+    default = [p for p in profiles if p.is_default]
+    profiles = default[:1] or profiles
     max_streams = sum(p.max_streams for p in profiles)
-    viewers = sum(p.current_viewers for p in profiles)
     if max_streams == 0:
         return True
+    used = 0
+    for p in profiles:
+        n = _lines_used(p)
+        if n is None:
+            return False
+        used += n
     if max_streams == 1:
-        return viewers == 0
-    return viewers + 1 <= max_streams - 1
+        return used == 0
+    return used + 1 <= max_streams - 1
 
 
 _UA = {}
@@ -348,9 +400,14 @@ def probe(url, user_agent):
 
 
 def record(stream_id, stats):
+    """The probe's values into the stream's stream_stats, keeping what Dispatcharr stores there itself (bitrate,
+    audio tracks, start-up time): its own proxy merges the same way."""
     from django.utils import timezone as dj_tz
     from apps.channels.models import Stream
-    Stream.objects.filter(id=stream_id).update(stream_stats=stats, stream_stats_updated_at=dj_tz.now())
+    current = Stream.objects.filter(id=stream_id).values_list("stream_stats", flat=True).first()
+    merged = dict(current) if isinstance(current, dict) else {}
+    merged.update({k: v for k, v in stats.items() if v is not None})
+    Stream.objects.filter(id=stream_id).update(stream_stats=merged, stream_stats_updated_at=dj_tz.now())
 
 
 # ---- Batches
@@ -462,10 +519,21 @@ def _run_now(stop, data_dir, settings, log):
         save_state(data_dir, st)
 
 
+def _reset_db():
+    """Drop this thread's database connection when it has broken or aged out; the next query opens a new one.
+    (The thread has its own connection, which the service's own reset doesn't reach.)"""
+    try:
+        from django.db import close_old_connections
+        close_old_connections()
+    except Exception:
+        pass
+
+
 def _loop(stop, data_dir, settings_fn, log):
     next_log = 0
     while not stop.is_set():
         try:
+            _reset_db()
             settings = settings_fn() or {}
             if take_flag(data_dir, NOW_FLAG):
                 _run_now(stop, data_dir, settings, log)
@@ -479,6 +547,7 @@ def _loop(stop, data_dir, settings_fn, log):
                     stop.wait(IDLE_WAIT_S)  # nothing to do, or the house is watching
                 continue
         except Exception as exc:
+            _reset_db()
             if log:
                 log("measure: thread round failed: %s" % exc)
         stop.wait(IDLE_WAIT_S)

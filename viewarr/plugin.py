@@ -3,9 +3,11 @@
 
 Backups of an admin's whole Viewarr setup are kept in Dispatcharr's plugin data folder (admins only).
 
-The settings live in Dispatcharr's own plugin settings, which every signed-in user can read: Viewarr fetches them
-from /api/plugins/plugins/ when it starts. Admins change them here or from Viewarr (Settings → Profiles → Away
-addresses). Only addresses are kept, never secrets.
+The settings live in Dispatcharr's own plugin settings. Dispatcharr hands them only to admins (/api/plugins/plugins/
+leaves the settings out for every other signed-in user), so an admin's Viewarr reads them from there when it starts
+and anything every TV needs is published by the service to each user's app data instead (viewarr_server, as the
+"functions" map is). Admins change them here or from Viewarr (Settings → Profiles → Away addresses). Only addresses
+are kept, never secrets.
 """
 
 import importlib.util
@@ -30,6 +32,24 @@ _OLD_DATA = os.path.join(os.path.dirname(_HERE), "_data", "viewarr")
 _DATA = _OLD_DATA
 # Dispatcharr's watched logos folder (its web server serves it): where the timeshift's link sits.
 _LOGOS = "/data/logos"
+
+
+def _web_worker():
+    """Why this process mustn't host the service (a short reason), or "" when it may: a uWSGI web worker, or any
+    process where gevent has replaced threading. daphne and the Celery workers are neither."""
+    import sys
+    try:
+        import uwsgi  # noqa: F401  (only importable inside a uWSGI process)
+        return "uWSGI"
+    except ImportError:
+        pass
+    monkey = sys.modules.get("gevent.monkey")  # (not imported here: nothing is patched unless something loaded it)
+    try:
+        if monkey is not None and monkey.is_module_patched("threading"):
+            return "gevent"
+    except Exception:
+        pass
+    return ""
 
 
 def _backups():
@@ -123,6 +143,15 @@ class Plugin:
 
     def on_leader_acquired(self, context):
         log = (context or {}).get("logger")
+        # Every Dispatcharr process takes part in the election, the web workers too. In those (uWSGI with gevent)
+        # the "native thread" Dispatcharr starts the service on is really a greenlet on the worker's one thread: the
+        # service's waits and outside requests would share it with everyone's web requests and streams. Raising here
+        # is Dispatcharr's own way to say no: it stops, logs it, releases the lease at once and keeps this process
+        # from trying again for 10 s, then 20 s, up to 5 min, so daphne or a Celery process takes the service.
+        why = _web_worker()
+        if why:
+            raise RuntimeError("Viewarr's service doesn't run inside a web worker (%s); leaving it to another "
+                               "Dispatcharr process" % why)
         _use(context)
         os.makedirs(_DATA, exist_ok=True)
         server = self._server()

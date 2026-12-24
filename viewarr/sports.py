@@ -33,6 +33,15 @@ try:
 except Exception:  # (no tz database: UTC; only the 3pm blackout and "17:30" texts shift)
     _LONDON = timezone.utc
 
+# The house's own time zone, for the times in "why" texts and for which day is "today" on the scoreboards
+# (server.py sets it every round from clock.py, Dispatcharr's time zone setting). Unset (this file used on its own):
+# UK time, as it always was. The 3pm blackout and the UK listings stay UK time whatever the house's zone.
+LOCAL_TZ = None
+
+
+def _local_tz():
+    return LOCAL_TZ or _LONDON
+
 H = 3_600_000
 MIN = 60_000
 DAY = 86_400_000
@@ -91,7 +100,7 @@ def _parse_iso_ms(s):
 
 def _hhmm(ms):
     """Dates.time (24 h, the house's zone)."""
-    return datetime.fromtimestamp(ms / 1000, _LONDON).strftime("%H:%M")
+    return datetime.fromtimestamp(ms / 1000, _local_tz()).strftime("%H:%M")
 
 
 def _oset(items):
@@ -121,6 +130,21 @@ class _Http:
         self.get = get or _default_http_get
         self.log = log
         self.count = 0
+        self.said = set()  # (host, code) already logged by this round
+
+    def _say(self, url, code):
+        """A refused or failed request, logged once a round per address and answer (the code used to be dropped, so
+        a source answering 403 for hours looked like "no games")."""
+        if not self.log:
+            return
+        try:
+            host = url.split("://", 1)[-1].split("/", 1)[0]
+        except Exception:
+            host = "?"
+        if (host, code) in self.said:
+            return
+        self.said.add((host, code))
+        self.log("sports: %s answered %s (said once a round)" % (host, ("HTTP %s" % code) if code else "nothing (no connection or timed out)"))
 
     def json(self, url, headers=None):
         self.count += 1
@@ -132,6 +156,8 @@ class _Http:
             return False, 0, None
         ok = 200 <= (code or 0) < 300
         body = None
+        if not ok:
+            self._say(url, code or 0)
         if ok:
             try:
                 body = json.loads(text)
@@ -723,7 +749,7 @@ def _league_games(http, league, now_ms, pool, horizon_days):
     [horizon_days] ahead are fetched: compute() reports 3 days, the app's 35-day look-ahead isn't needed.)"""
     if not _BASE:
         return []  # (no sports data address added)
-    today = datetime.fromtimestamp(now_ms / 1000, _LONDON).date()
+    today = datetime.fromtimestamp(now_ms / 1000, _local_tz()).date()
 
     def board(q):
         ok, _, body = http.json("%s/%s/scoreboard%s" % (_BASE, league, q))
@@ -1207,8 +1233,17 @@ class _GuideIndex:
         return hits[:60]
 
 
+def _side_channel(c, g):
+    """A team's own channel for one of the game's sides ("Celtic TV" for Aberdeen v Celtic)."""
+    k = _cc_key(c.get("name") or "")
+    return len(k) >= 3 and k in aliases((g.home_names or [g.home]) + (g.away_names or [g.away]))
+
+
 def channel_for_game(gi, g):
-    """GuideViewModel.channelForGame: a programme naming both sides, starting 3 h before to 1 h after kick-off."""
+    """GuideViewModel.channelForGame: a programme naming both sides, starting 3 h before to 1 h after kick-off.
+    A broadcaster before a side's own channel (2026-12-20: Aberdeen v Celtic went to Celtic TV, its guide's entry
+    starting right on kick-off, and not to Sky Sports Football, whose coverage started an hour before), then the
+    one starting nearest kick-off."""
     found, seen = [], set()
     for w in search_words(g):
         for p in gi.search_ending(w, g.start - 3 * H, g.start + 7 * H):
@@ -1223,7 +1258,8 @@ def channel_for_game(gi, g):
     for c, p in found:
         if g.start - 3 * H <= p["start"] <= g.start + H and \
                 text_is_game(p["title"] + " " + (p.get("sub_title") or ""), g) == SURE:
-            if best is None or abs(p["start"] - g.start) < abs(best[1]["start"] - g.start):
+            if best is None or (_side_channel(c, g), abs(p["start"] - g.start)) < \
+                    (_side_channel(best[0], g), abs(best[1]["start"] - g.start)):
                 best = (c, p)
     return best
 
@@ -1297,11 +1333,20 @@ def live_events_now(now_ms, chans, progs, games, known):
         if x:
             soon.append((c, x))
 
+    # (A guide entry naming the game only in its episode line, "Live: Scottish Premiership Football" /
+    # "Aberdeen v Celtic", is the game too when that game is in Live now itself: once, with its teams and score.)
+    placed = [x[0] for x in games]
+
     def scheduled(p):
         if not known:
             return False
         t = " " + norm(p["title"]) + " "
-        return any(norm_text_is_game(t, g) == SURE for g in known)
+        if any(norm_text_is_game(t, g) == SURE for g in known):
+            return True
+        if not p.get("sub_title") or not placed:
+            return False
+        t = " " + norm(p["title"] + " " + p["sub_title"]) + " "
+        return any(norm_text_is_game(t, g) == SURE for g in placed)
 
     def distinct(l):
         out, seen = [], set()
@@ -1418,7 +1463,21 @@ def compute(now_s, channels, programmes, followed, plugin_groups, http_get=None,
                 known[g.id] = g
                 order.append(g)
             shown_ids.add(g.id)
+    # The games the quick score checks watch (alerts.py): the followed ones, and a headline game only when it is in
+    # a followed league or has a followed team in it (their game in another competition, or one the follow's own
+    # fetch missed this round). The other headline games are for Live now alone: nobody is told their scores, and
+    # checking them meant asking for every big league's scoreboard every 45 seconds, nearly round the clock.
+    fol_leagues = {f["league"] for f in follows if f["kind"] == "League"}
+    fol_teams = {}  # sport → the followed teams' names in it (a football follow isn't a hockey team of the same name)
+    for f in follows:
+        if f["kind"] == "Team" and f.get("name"):
+            fol_teams.setdefault(f["league"].split("/")[0], set()).update(aliases([f["name"]]))
+    watch = set(shown_ids)
     for g in head:
+        teams = fol_teams.get((g.league or "").split("/")[0])
+        if g.league in fol_leagues or (teams and teams.intersection(
+                aliases((g.home_names or [g.home]) + (g.away_names or [g.away])))):
+            watch.add(g.id)
         if g.id not in known:
             known[g.id] = g
             order.append(g)
@@ -1501,6 +1560,8 @@ def compute(now_s, channels, programmes, followed, plugin_groups, http_get=None,
 
     out = {"v": 1, "at": int(now_s), "live": live, "games": games_out}
     _prune(out, now // 1000)
+    # (After the size check: server.py takes this out before the result goes to the TVs.)
+    out["watch"] = sorted(i for i in watch if i in out["games"])
     if log:
         log("sports: %d follows, %d games, %d live, %d programmes, %d requests, %.1fs (ESPN and UK listings %.1fs, "
             "programmes %.1fs, placing %.1fs)" % (

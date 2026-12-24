@@ -74,6 +74,18 @@ def _interval_s():
         return _module("timeshift").setting_number(_own_settings().get("update_every"), INTERVAL_S // 60, 2, 60) * 60
     except Exception:
         return INTERVAL_S
+    finally:
+        # (Asked every loop, a minute or less apart: the database connection is handed back each time, not held
+        # between polls, whichever of Dispatcharr's processes runs the service.)
+        _release_db()
+
+
+def _release_db():
+    try:
+        from django.db import close_old_connections
+        close_old_connections()
+    except Exception:
+        pass
 
 
 def _own_settings():
@@ -122,7 +134,29 @@ def _sports():
 
 
 def _channels():
-    from apps.channels.models import Channel
+    """Every channel as the house sees it. Since Dispatcharr 0.35 a name, number, group, guide id or guide entry
+    changed by hand on a channel made from a playlist is kept beside the channel (its "override"), and Dispatcharr's
+    own outputs show that value; read the same way here, so a renamed, renumbered or regrouped channel is matched
+    under what the TVs show. An older Dispatcharr (no overrides): the channel's own fields."""
+    from apps.channels.models import Channel, ChannelGroup
+    effective = getattr(Channel.objects, "with_effective_values", None)
+    if effective is not None:
+        try:
+            groups = dict(ChannelGroup.objects.values_list("id", "name"))
+            out = []
+            for cid, uuid, name, number, tvg_id, epg, group in effective().values_list(
+                "id", "uuid", "effective_name", "effective_channel_number", "effective_tvg_id",
+                "effective_epg_data_id", "effective_channel_group_id",
+            ):
+                out.append({
+                    "id": cid, "uuid": str(uuid), "name": name or "",
+                    "number": float(number) if number is not None else None,
+                    "group": groups.get(group) if group is not None else None,
+                    "tvg_id": tvg_id or None, "_epg": epg,
+                })
+            return out
+        except Exception:
+            pass  # (the override fields named differently in some other version: the plain fields below)
     out = []
     for c in Channel.objects.select_related("channel_group").only(
         "id", "uuid", "name", "channel_number", "tvg_id", "epg_data_id", "channel_group__name"
@@ -157,10 +191,15 @@ def _guide_stamp():
 
 def _lineup_ids():
     """The ids of the channels in the house's lineup: enabled in at least one channel profile (every channel when
-    there are no profiles), radio left out. None when it can't be worked out (then every channel counts)."""
+    there are no profiles), radio left out (as set on the channel by hand since Dispatcharr 0.35, else as the
+    playlist has it). None when it can't be worked out (then every channel counts)."""
     try:
         from apps.channels.models import Channel, ChannelProfile, ChannelProfileMembership
-        qs = Channel.objects.filter(is_radio=False)
+        effective = getattr(Channel.objects, "with_effective_values", None)
+        if effective is not None:
+            qs = effective().filter(effective_is_radio=False)
+        else:
+            qs = Channel.objects.filter(is_radio=False)
         if ChannelProfile.objects.exists():
             qs = qs.filter(id__in=ChannelProfileMembership.objects.filter(enabled=True).values("channel_id"))
         return set(qs.values_list("id", flat=True))
@@ -505,41 +544,66 @@ def _publish(log=None):
         fn = functions({})
     _FN.clear()
     _FN.update(fn)
-    channels = _channels()
-    if fn["live"] or fn["games"]:
-        result = _sports().compute(
-            int(time.time()), [{k: v for k, v in c.items() if not k.startswith("_")} for c in channels],
-            _programmes_for(channels, _lineup_ids()),
-            # Followed games off: no fixtures or UK listings fetched (Live now still places ESPN's headline games).
-            _followed() if fn["games"] else [], _plugin_groups(),
-            # (sports.py writes plain lines: log("…"); the plugin's logger is an object.)
-            log=(lambda msg: log.info("Viewarr sports: %s", msg)) if log else None,
-            uk_listings=None if fn["games"] else [],
-        )
-    else:
-        result = {"live": [], "games": {}}
-    # A function switched off publishes nothing; the TVs read "functions" and hide it.
-    if not fn["live"]:
-        result["live"] = []
-    if not fn["games"]:
-        result["games"] = {}
-    result["functions"] = fn
-    result["v"] = VERSION
-    result["at"] = int(time.time())
-    # (Kept for the quick score checks between rounds.)
-    _LAST_GAMES.clear()
-    if fn["alerts"]:
-        _LAST_GAMES.update(result.get("games") or {})
-    result = _shrink(result)
-    data = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
-    size = len(data.encode("utf-8"))
-    users = 0
-    for user in get_user_model().objects.filter(is_active=True).only("id"):
-        UserAppData.objects.update_or_create(user=user, key=APP_KEY, defaults={"value": result, "byte_size": size})
-        users += 1
+    # The sports part is caught on its own: an error in it (a channel read, the placing, the write to the users)
+    # must not stop the jobs after it (just added, guide pictures, watch sync, the reports, best stream first).
+    problems = {}
+    channels, result, size, users = [], None, 0, 0
+    try:
+        channels = _channels()
+        if fn["live"] or fn["games"]:
+            sp = _sports()
+            try:
+                # (The house's own time zone, for "17:30" in the texts and which day is today.)
+                sp.LOCAL_TZ = _module("clock").local_tz()
+            except Exception:
+                pass
+            result = sp.compute(
+                int(time.time()), [{k: v for k, v in c.items() if not k.startswith("_")} for c in channels],
+                _programmes_for(channels, _lineup_ids()),
+                # Followed games off: no fixtures or UK listings fetched (Live now still places ESPN's headline games).
+                _followed() if fn["games"] else [], _plugin_groups(),
+                # (sports.py writes plain lines: log("…"); the plugin's logger is an object.)
+                log=(lambda msg: log.info("Viewarr sports: %s", msg)) if log else None,
+                uk_listings=None if fn["games"] else [],
+            )
+        else:
+            result = {"live": [], "games": {}}
+        # (The games the quick score checks watch; not for the TVs. None: an older sports.py, every game.)
+        watch = result.pop("watch", None)
+        # A function switched off publishes nothing; the TVs read "functions" and hide it.
+        if not fn["live"]:
+            result["live"] = []
+        if not fn["games"]:
+            result["games"] = {}
+        result["functions"] = fn
+        result["v"] = VERSION
+        result["at"] = int(time.time())
+        # Kept for the quick score checks between rounds: only the games somebody follows (the other headline
+        # games are for Live now; no TV shows their scores). Copies, as the checks write each game's state back.
+        _LAST_GAMES.clear()
+        if fn["alerts"]:
+            _LAST_GAMES.update({gid: dict(g) for gid, g in (result.get("games") or {}).items()
+                                if watch is None or gid in watch})
+        result = _shrink(result)
+        data = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+        size = len(data.encode("utf-8"))
+        for user in get_user_model().objects.filter(is_active=True).only("id"):
+            UserAppData.objects.update_or_create(user=user, key=APP_KEY, defaults={"value": result, "byte_size": size})
+            users += 1
+    except Exception as exc:
+        # Nothing (more) is published: the TVs keep the last good result. The games already kept for the score
+        # checks stay as they were, unless alerts are off.
+        problems["sports"] = str(exc)[:160]
+        if log:
+            log.exception("Viewarr: sports failed; the other jobs carry on")
+        if not fn["alerts"]:
+            _LAST_GAMES.clear()
+        if not isinstance(result, dict):
+            result = {"live": [], "games": {}}
+        result.setdefault("at", int(time.time()))
+        close_old_connections()
     # What's just arrived on each streaming service (justadded.py, JustWatch): once a day, for Viewarr's
     # "<service> · Just added" rows.
-    problems = {}
     just = None
     try:
         ja = _module("justadded")
@@ -584,7 +648,7 @@ def _publish(log=None):
         if log:
             log.warning("Viewarr: watch sync failed: %s", exc)
     recorded = 0
-    if fn["recordings"]:
+    if fn["recordings"] and "sports" not in problems:
         try:
             recorded = record_wanted(result, channels, log)
         except Exception as exc:
@@ -602,6 +666,8 @@ def _publish(log=None):
         "live": len(result.get("live", [])), "games": len(result.get("games", {})),
         "sources": srcs,
     }
+    if problems.get("sports"):
+        status["sports_error"] = problems["sports"]
     if log:
         log.info("Viewarr server sports: %s", status)
     # One line per job for Viewarr's Activity page (admins only); never allowed to spoil the round.
@@ -745,6 +811,7 @@ def service(stop_event, log=None, status_path=None):
                         json.dump(status, f)
                 except Exception:
                     pass
+        wait = 60
         try:
             al = _module("alerts")
             if _FN.get("alerts", True):
@@ -753,7 +820,12 @@ def service(stop_event, log=None, status_path=None):
             else:
                 # Off: the stored alerts are emptied once, so no TV shows an old one.
                 al.clear(log)
+            # (Worked out in here: an error in it must not end the service; then the next look is in a minute.)
+            if al.watch_list(_LAST_GAMES, time.time()):
+                wait = QUICK_S
         except Exception as exc:
             if log:
                 log.warning("Viewarr: score alerts check failed: %s", exc)
-        stop_event.wait(QUICK_S if _module("alerts").watch_list(_LAST_GAMES, time.time()) else 60)
+        # (No database connection held while waiting.)
+        _release_db()
+        stop_event.wait(wait)

@@ -1,8 +1,8 @@
 """Timeshift for Viewarr: pause, rewind and fast-forward live TV on any channel, from a buffer kept on the server.
 
-While a TV watches a channel, ffmpeg copies that channel from Dispatcharr's own proxy (which shares the one provider
-connection with everyone watching it, so the buffer costs no extra connection) into a sliding HLS playlist of the
-last couple of hours. The files sit under Dispatcharr's /data/logos folder, which its web server already serves
+While a TV watches a channel, a recorder (segmenter.py, its own process) copies that channel from Dispatcharr's own
+proxy (which shares the one provider connection with everyone watching it, so the buffer costs no extra connection)
+into a sliding HLS playlist of the last couple of hours, byte for byte as it arrives. The files sit under Dispatcharr's /data/logos folder, which its web server already serves
 without a sign-in, in a folder named by a random token, so only a TV that was told the token can find it.
 
 How a TV asks (Dispatcharr only lets admins run plugin actions, and every user must be able to pause, so the asking
@@ -15,7 +15,7 @@ goes through each user's own app data, which any signed-in user can write, watch
                                                              "started_at": <s>, "ready": true}},
                                       "refused": {"<uuid>": "<why>"}}
 
-A buffer starts when any TV asks for its channel, is shared by every TV on that channel, and stops (ffmpeg ended,
+A buffer starts when any TV asks for its channel, is shared by every TV on that channel, and stops (the recorder ended,
 folder deleted) as soon as no TV wants it: a TV that moved to another channel or stopped lets go at once, and one
 that simply went quiet (switched off, lost its network) is let go after KEEPALIVE_S. Leftovers from a crash are
 cleared when the service starts.
@@ -57,7 +57,17 @@ BUF_NAME = re.compile(r"^[0-9a-f]{32}$")
 OLD_RECORDINGS_DIR = "/data/recordings/.viewarr-timeshift"
 # Dispatcharr's own web server inside the container (uWSGI's HTTP port, which nginx hands /proxy/ to); overridable.
 PROXY_BASE = os.environ.get("VIEWARR_TS_PROXY", "http://127.0.0.1:5656")
-FFMPEG = "/usr/local/bin/ffmpeg" if os.path.exists("/usr/local/bin/ffmpeg") else "ffmpeg"
+SEGMENTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "segmenter.py")
+
+
+def _python():
+    """The Python to run the recorder with: Dispatcharr's own (inside its web server sys.executable is the server)."""
+    import sys
+    for path in (os.path.join(sys.prefix, "bin", "python3"), shutil.which("python3") or "", sys.executable or ""):
+        if path and os.path.basename(path).startswith("python") and os.path.exists(path):
+            return path
+    return "python3"
+
 
 SEGMENT_S = 4
 KEEPALIVE_S = 60
@@ -77,13 +87,18 @@ SPACE_EVERY_S = 60
 LOW_SPACE_REST_S = 300
 # buffer_space() writes a probe file: its answer is kept this long for the status.
 SUGGEST_TTL_S = 3600
-RESTARTS = 5
+RESTARTS = 6
 RESTART_WINDOW_S = 600
-# After a stop, the next start waits: 20 s, then twice as long each time (at most 5 min). Given up (RESTARTS in
-# RESTART_WINDOW_S): that channel is left alone GIVE_UP_S. (2026-11-25: restarts every few seconds against a channel
-# whose stream was failing each held one of Dispatcharr's web workers, until none was left: no live TV, no app.)
-RESTART_BACKOFF_S = 20
+# After the recorder stops (the stream ended or went silent: Dispatcharr reconnecting, or moving the channel to another
+# stream), the next start waits: 2 s, then twice as long each time (at most 5 min), and only with the channel playing.
+# A recorder that then ran STEADY_S counts as recovered: the waits start again from 2 s. Given up (RESTARTS short runs
+# in RESTART_WINDOW_S): that channel is left alone GIVE_UP_S. (2026-11-25: restarts every few seconds against a
+# channel whose stream was failing each held one of Dispatcharr's web workers, until none was left: no live TV, no
+# app. 2026-12-22: the first wait was 20 s, a 20 s hole in the buffer for every hiccup of the stream.)
+RESTART_BACKOFF_S = 2
 RESTART_BACKOFF_MAX_S = 300
+STEADY_S = 60
+REJOIN_WAIT_S = 10
 GIVE_UP_S = 900
 # A channel's buffer starts only once it has been playing this long: connecting in its first seconds, while the TV's
 # own player is still filling up, made the picture stutter at the start (2026-11-25).
@@ -118,7 +133,7 @@ _UUID = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 
 
 def _popen():
-    """Popen for ffmpeg. The subprocess module as Dispatcharr has it (gevent's, once it's patched in): it starts
+    """Popen for the recorder. The subprocess module as Dispatcharr has it (gevent's, once it's patched in): it starts
     processes from the service's thread. gevent's saved copy of the standard library's Popen (0.6.6 used it) can't
     fork under gevent: every start failed with "'NoneType' object is not callable" (2026-11-25), and timeshift never
     started on any channel. That copy only when the module's own is somehow missing."""
@@ -132,7 +147,7 @@ def _popen():
             return original
     except Exception:
         pass
-    raise RuntimeError("no way to start ffmpeg here")
+    raise RuntimeError("no way to start the recorder here")
 
 
 def settings_of(settings):
@@ -227,39 +242,25 @@ class Buffer:
         self.ready = False
         self.restarts = []
         self.next_start = 0.0
+        self.spawned_at = 0.0
         self.log_path = None
 
     @property
     def url(self):
         return "%s/%s/index.m3u8" % (URL_BASE, self.token)
 
-    def command(self, append):
-        flags = "delete_segments+program_date_time+independent_segments+temp_file"
-        if append:
-            flags += "+append_list+discont_start"
-        return [
-            FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-user_agent", "Viewarr-Timeshift", "-rw_timeout", "20000000",
-            "-fflags", "+genpts+discardcorrupt",
-            "-i", "%s/proxy/ts/stream/%s" % (PROXY_BASE, self.uuid),
-            "-map", "0:v?", "-map", "0:a?", "-c", "copy",
-            "-f", "hls", "-hls_time", str(SEGMENT_S),
-            # A sliding window: the playlist lists the last window_s and older segments are deleted. No playlist type,
-            # so players treat it as live with a seekable window (a DVR window), not as a recording that grows.
-            "-hls_list_size", str(max(3, self.window_s // SEGMENT_S)),
-            "-hls_delete_threshold", "2",
-            "-hls_flags", flags,
-            "-hls_segment_filename", os.path.join(self.dir, "seg_%06d.ts"),
-            os.path.join(self.dir, "index.m3u8"),
-        ]
+    def command(self):
+        # (An earlier run's playlist in the folder is carried on, after a break mark: segmenter.py.)
+        return [_python(), SEGMENTER, "%s/proxy/ts/stream/%s?output_format=mpegts" % (PROXY_BASE, self.uuid), self.dir, str(self.window_s)]
 
-    def spawn(self, log_dir, append=False):
+    def spawn(self, log_dir):
         os.makedirs(self.dir, exist_ok=True)
         os.makedirs(log_dir, exist_ok=True)
         self.log_path = os.path.join(log_dir, "ts_%s.log" % self.token)
         err = open(self.log_path, "ab")
         try:
-            self.proc = _popen()(self.command(append), stdin=open(os.devnull, "rb"), stdout=open(os.devnull, "wb"),
+            self.spawned_at = time.time()
+            self.proc = _popen()(self.command(), stdin=open(os.devnull, "rb"), stdout=open(os.devnull, "wb"),
                                  stderr=err, close_fds=True, start_new_session=True)
         finally:
             err.close()
@@ -285,7 +286,7 @@ class Buffer:
 
     def kill(self):
         # Stopped at once (SIGKILL), not asked to finish: its folder is deleted straight after, so there's nothing to
-        # finish writing, and asking took up to 2 s while ffmpeg kept the channel's stream open on the old channel.
+        # finish writing, and asking took up to 2 s while the recorder kept the channel's stream open on the old channel.
         # (2026-12-08: the buffer should let go the moment the TV changes channel.)
         p = self.proc
         if p is not None and p.poll() is None:
@@ -306,8 +307,8 @@ class Buffer:
 
 
 def sweep(log=None, log_dir=None):
-    """Leftovers from an earlier run (a crash or a restart of Dispatcharr): stray ffmpeg copies, their folders and
-    their ffmpeg logs (ts_*.log in [log_dir])."""
+    """Leftovers from an earlier run (a crash or a restart of Dispatcharr): stray recorders, their folders and
+    their logs (ts_*.log in [log_dir])."""
     killed = 0
     try:
         for pid in os.listdir("/proc"):
@@ -318,7 +319,7 @@ def sweep(log=None, log_dir=None):
                     cmd = f.read()
             except OSError:
                 continue
-            if b"ffmpeg" in cmd and b"/viewarr-ts/" in cmd:
+            if (b"ffmpeg" in cmd or b"segmenter.py" in cmd) and b"/viewarr-ts/" in cmd:
                 try:
                     os.kill(int(pid), signal.SIGKILL)
                     killed += 1
@@ -345,7 +346,7 @@ def sweep(log=None, log_dir=None):
                 except OSError:
                     pass
     if log and (killed or left or logs):
-        log("timeshift: cleared %d leftover buffer folder(s), %d stray ffmpeg, %d old log(s)" % (left, killed, logs))
+        log("timeshift: cleared %d leftover buffer folder(s), %d stray recorder(s), %d old log(s)" % (left, killed, logs))
 
 
 class Manager:
@@ -481,8 +482,8 @@ class Manager:
                     b.spawn(self.log_dir)
                 except Exception as exc:
                     self.failed_until[uuid] = time.time() + 60
-                    self.refused[uuid] = "ffmpeg didn't start"
-                    self.log("timeshift: couldn't start ffmpeg for %s: %s" % (uuid, exc))
+                    self.refused[uuid] = "the recorder didn't start"
+                    self.log("timeshift: couldn't start the recorder for %s: %s" % (uuid, exc))
                     b.kill()
                     changed = True
                     continue
@@ -492,6 +493,8 @@ class Manager:
                 changed = True
                 continue
             if not b.alive():
+                if b.next_start == 0.0 and b.spawned_at and now - b.spawned_at >= STEADY_S:
+                    b.restarts = []
                 b.restarts = [t for t in b.restarts if now - t < RESTART_WINDOW_S]
                 if len(b.restarts) >= RESTARTS:
                     self.log("timeshift: %s keeps stopping (%s); given up for %d min" % (uuid, b.last_error() or "no message", GIVE_UP_S // 60))
@@ -506,12 +509,18 @@ class Manager:
                     wait = min(RESTART_BACKOFF_S * (2 ** len(b.restarts)), RESTART_BACKOFF_MAX_S)
                     b.next_start = now + wait
                     self.log("timeshift: %s stopped (%s); trying again in %d s" % (uuid, b.last_error() or "no message", wait))
-                if now < b.next_start or not channel_playing(uuid):
+                if now < b.next_start:
+                    continue
+                # (With the channel playing again: a TV on live TV starts it again by itself within seconds. Not
+                # playing after REJOIN_WAIT_S more and still asked for: the TV is paused or watching from the buffer,
+                # so nobody else will start it, and the recorder does. It was left waiting for good, and the buffer
+                # ended where the stream had dropped.)
+                if not channel_playing(uuid) and now < b.next_start + REJOIN_WAIT_S:
                     continue
                 b.next_start = 0.0
                 b.restarts.append(now)
                 try:
-                    b.spawn(self.log_dir, append=True)
+                    b.spawn(self.log_dir)
                 except Exception:
                     pass
             if not b.ready and b.segments() >= 2:

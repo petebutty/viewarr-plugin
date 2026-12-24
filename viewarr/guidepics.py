@@ -122,7 +122,39 @@ def _server(url):
 
 def run(settings, lineup, guide_stamp, log=None):
     """One round: rebuilt and written to every active user when the guide changed or an hour has gone by. Returns a
-    short status for the round's log line."""
+    short status for the round's log line. A round that keeps the stored list still hands it to any user who has
+    none yet."""
+    out = _round(settings, lineup, guide_stamp, log)
+    try:
+        _fill_new_users(log)
+    except Exception as exc:  # (never allowed to spoil the round's result)
+        if log:
+            log("guide pictures: couldn't copy the list to new users (%s)" % str(exc)[:160])
+    return out
+
+
+def _fill_new_users(log=None):
+    """Anyone active with no guide pictures yet (an account made since the last write) gets a copy of the newest stored one,
+    so they needn't wait for the next rebuild (up to an hour). One small query a round when nobody's missing; no outside request."""
+    from django.contrib.auth import get_user_model
+    from apps.accounts.models import UserAppData
+    missing = list(get_user_model().objects.filter(is_active=True).exclude(app_data_entries__key=KEY)
+                   .values_list("id", flat=True))
+    if not missing:
+        return 0
+    newest = UserAppData.objects.filter(key=KEY).order_by("-updated_at").first()
+    if newest is None:
+        return 0
+    n = 0
+    for uid in missing:
+        _, made = UserAppData.objects.get_or_create(user_id=uid, key=KEY, defaults={"value": newest.value, "byte_size": newest.byte_size})
+        n += 1 if made else 0
+    if n and log:
+        log("guide pictures: copied to %d new user(s)" % n)
+    return n
+
+
+def _round(settings, lineup, guide_stamp, log=None):
     groups = [g for g in (settings.get("guide_picture_groups") or DEFAULT_GROUPS).split(",")]
     key = (guide_stamp, tuple(sorted(g.strip().lower() for g in groups)), tuple(sorted(lineup)) if lineup else None)
     now = time.time()

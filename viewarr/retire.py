@@ -4,8 +4,11 @@ guide properly, logos included). Run at every start of the service until it has 
   * channels the guide pointed at "Viewarr: Sky guide" go back to the guide they had (guide_backup.json), unless
     someone chose another guide for them since;
   * logos the plugin set go back to the earlier one (logo_backup.json), unless someone changed that logo since;
-  * the "Viewarr: Sky guide" source and its file are deleted once no channel uses it any more (a channel still on it,
-    chosen by hand, keeps its listings until someone moves it to another guide);
+  * a channel still on "Viewarr: Sky guide" after that (chosen by hand, or with no earlier guide kept) moves to the one
+    guide entry of the same name in another source when there is exactly one with listings (the rule reports.py uses),
+    else to no guide: the source has had no listings since 0.6.8, so nothing shown is lost, and waiting for someone
+    to move them by hand meant this never finished;
+  * the "Viewarr: Sky guide" source and its file are deleted;
   * the guide's review list in the TVs' app data (viewarr_guide) and the old settings go.
 """
 import json
@@ -74,6 +77,39 @@ def _put_back_logos(data_dir):
     return n
 
 
+def _reports():
+    """reports.py beside this file (its guide match by name), or None when it can't be loaded."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "viewarr_reports", os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _move_off(ours, source_ids):
+    """Channels still on the plugin's own guide source: each to the one same-named entry elsewhere, else to no guide.
+    Returns what was done, for the log: ["Sky Two → no guide", …]."""
+    from apps.channels.models import Channel
+    reports = _reports()
+    moved = []
+    for ch in Channel.objects.select_related("epg_data").filter(epg_data_id__in=ours).order_by("id"):
+        new = None
+        try:
+            new = reports.match_guide(ch) if reports else None
+        except Exception:
+            new = None
+        if new is not None and (new.id in ours or new.epg_source_id in source_ids):
+            new = None    # (another of the plugin's own entries is no better)
+        ch.epg_data_id = new.id if new is not None else None
+        ch.save(update_fields=["epg_data"])
+        moved.append("%s → %s" % (ch.name, ("%s (%s)" % (new.name, new.epg_source.name)) if new is not None else "no guide"))
+    return moved
+
+
 def run(data_dir, log=None):
     if os.path.exists(os.path.join(data_dir, DONE)):
         return
@@ -95,11 +131,15 @@ def run(data_dir, log=None):
             os.remove(os.path.join(data_dir, name))
         except OSError:
             pass
+    moved = _move_off(ours, {s.id for s in srcs}) if ours else []
     still = Channel.objects.filter(epg_data_id__in=ours).count() if ours else 0
     if still == 0:
         for s in srcs:
             s.delete()
         shutil.rmtree(GUIDE_DIR, ignore_errors=True)
+    if log and moved:
+        log("Sky TV guide: %d channel(s) were still on the plugin's old guide source, which has no listings: %s"
+            % (len(moved), "; ".join(moved)))
     if log and (guides or logos or srcs):
         log("Sky TV guide and channel logos removed: %d channel(s) back on their earlier guide, %d logo(s) put back%s"
             % (guides, logos, (", the plugin's guide source kept while %d channel(s) still use it" % still) if still

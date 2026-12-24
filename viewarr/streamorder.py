@@ -11,7 +11,8 @@ Settings → Live TV too), and the highest total goes first; ties keep the curre
   * provider: points per M3U account ("points_providers": "Main=15, Backup=5"; none to start);
   * 50 / 60 fps (measured): 0 to start (more favours smooth sport);
   * played well on a TV this week: +5; failed lately (once in a day, three times in a week, a "dead" report from
-    the TVs, or marked stale by Dispatcharr): -100. Health comes from each TV's ``viewarr_stream_health``, merged;
+    the TVs, three failed probes at night with no good one or good play since, or marked stale by Dispatcharr):
+    -100. Health comes from each TV's ``viewarr_stream_health``, merged;
   * not measured yet while another of the channel's streams is: -25 (measured beats assumed).
 The starting points give the order the plugin used before points (its old score × 5). A change of points reorders
 every channel at the next round (the hour's hold is skipped once). Each stream's total and why go to every TV
@@ -104,13 +105,15 @@ def tier_from_name(name):
     return 3
 
 
-def tier_from_height(height):
-    """The tier for a measured picture height (1080 → 3, 720 → 2, 576 → 1, 2160 → 0.5)."""
-    if height >= 1800:
+def tier_from_height(height, width=0):
+    """The tier for a measured picture (1080 → 3, 720 → 2, 576 → 1, 2160 → 0.5). Either side reaching the tier
+    counts: a letterboxed film channel is sent full width with the black bars cut off (1920x800, 1280x534), and a
+    4:3 one full height (1440x1080)."""
+    if height >= 1800 or width >= 3200:
         return 0.5
-    if height >= 1000:
+    if height >= 1000 or width >= 1800:
         return 3
-    if height >= 700:
+    if height >= 700 or width >= 1200:
         return 2
     return 1
 
@@ -121,7 +124,7 @@ def tier(stream):
     res = str(stats.get("resolution") or "")
     m = re.match(r"^\s*(\d{3,4})\s*x\s*(\d{3,4})\s*$", res, re.I)
     if m:
-        return tier_from_height(int(m.group(2)))
+        return tier_from_height(int(m.group(2)), int(m.group(1)))
     return tier_from_name(stream.name)
 
 
@@ -134,7 +137,13 @@ def fps50(stream):
 
 
 def failed_lately(entry, now, stale):
-    fails = [t for t in (entry or {}).get("f", []) if now - t < WEEK_S]
+    """Failed once in a day or three times in a week, marked stale, or failing the night's probes ("dead": the last
+    try, however long ago) with no good play on a TV since."""
+    entry = entry or {}
+    fails = [t for t in entry.get("f", []) if now - t < WEEK_S]
+    dead = entry.get("dead") or 0
+    if dead and dead > (entry.get("ok") or 0):
+        return True
     return bool(stale) or any(now - t < DAY_S for t in fails) or len(fails) >= 3
 
 
@@ -205,6 +214,34 @@ def house_health(now, extra_fails=None):
     from apps.accounts.models import UserAppData
     values = [row.value for row in UserAppData.objects.filter(key=HEALTH_KEY).only("value")]
     return merge_health(values, now, extra_fails)
+
+
+_MEASURE = {}
+
+
+def probe_dead(data_dir):
+    """{stream id: last try} for streams failing the night's probes (measure.py beside this file, its probe_dead).
+    Read here rather than taken from extra_fails, whose times only count for a day or a week."""
+    if not data_dir:
+        return {}
+    try:
+        if "mod" not in _MEASURE:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "viewarr_measure", os.path.join(os.path.dirname(os.path.abspath(__file__)), "measure.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _MEASURE["mod"] = mod
+        return _MEASURE["mod"].probe_dead(data_dir)
+    except Exception:
+        return {}
+
+
+def mark_dead(health, dead):
+    """The probes' failing streams into the house health, as "dead": last try (failed_lately)."""
+    for sid, t in (dead or {}).items():
+        health.setdefault(int(sid), {"f": [], "ok": 0})["dead"] = int(t or 0) or 1
+    return health
 
 
 # ---- What to leave alone
@@ -422,7 +459,7 @@ def plan(data_dir=None, now=None, extra_fails=None, fresh=False):
     """The channels that would be reordered now, without changing anything (also the dry-run entry point)."""
     now = now or int(time.time())
     state = load_state(data_dir)
-    health = house_health(now, extra_fails)
+    health = mark_dead(house_health(now, extra_fails), probe_dead(data_dir))
     skip_groups = managed_groups()
     quiet = quiet_groups()
     pinned = pinned_channels()

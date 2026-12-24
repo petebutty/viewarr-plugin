@@ -134,7 +134,39 @@ def build(log=None):
 
 
 def run(data_dir, log=None):
-    """Once a day (after 05:00): fetch, publish to every active user. Returns a short status, or None when not due."""
+    """Once a day (after 05:00): fetch, publish to every active user. Returns a short status, or None when not due.
+    Every call (each round) also hands the stored lists to any user who has none yet."""
+    out = _daily(data_dir, log)
+    try:
+        _fill_new_users(log)
+    except Exception as exc:  # (never allowed to spoil the daily result)
+        if log:
+            log("just added: couldn't copy the lists to new users (%s)" % str(exc)[:160])
+    return out
+
+
+def _fill_new_users(log=None):
+    """Anyone active with no Just added lists yet (an account made since the last write) gets a copy of the newest stored one,
+    so they needn't wait for tomorrow's fetch. One small query a round when nobody's missing; no outside request."""
+    from django.contrib.auth import get_user_model
+    from apps.accounts.models import UserAppData
+    missing = list(get_user_model().objects.filter(is_active=True).exclude(app_data_entries__key=KEY)
+                   .values_list("id", flat=True))
+    if not missing:
+        return 0
+    newest = UserAppData.objects.filter(key=KEY).order_by("-updated_at").first()
+    if newest is None:
+        return 0
+    n = 0
+    for uid in missing:
+        _, made = UserAppData.objects.get_or_create(user_id=uid, key=KEY, defaults={"value": newest.value, "byte_size": newest.byte_size})
+        n += 1 if made else 0
+    if n and log:
+        log("just added: copied to %d new user(s)" % n)
+    return n
+
+
+def _daily(data_dir, log=None):
     os.makedirs(data_dir, exist_ok=True)
     mark = os.path.join(data_dir, "just_added_day.txt")
     today = clock.local_today().isoformat()
